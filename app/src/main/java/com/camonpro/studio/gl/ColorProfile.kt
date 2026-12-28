@@ -39,14 +39,14 @@ enum class ColorProfile(
         chipLabel = "NATURAL",
         description = "Warna bersih, over-sharpening ditekan, highlight roll-off lembut",
         grade = ColorGrade(
-            contrast = 1.0f,
-            saturation = 1.0f,
-            lift = 0.004f,
+            contrast = 1.06f,
+            saturation = 1.03f,
+            lift = 0f,
             gain = 1.0f,
             warmth = 0f,
-            skinProtect = 0.25f,
-            highlightSoftness = 0.45f,
-            shadowDepth = 0f
+            skinProtect = 0.35f,
+            highlightSoftness = 0.35f,
+            shadowDepth = -0.012f
         )
     ),
     IPHONE_RICH(

@@ -50,6 +50,12 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val supportsNoiseReductionOff: Boolean =
         noiseReductionModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF) == true
 
+    val supportsNoiseReductionMinimal: Boolean =
+        noiseReductionModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) == true
+
+    val supportsNoiseReductionFast: Boolean =
+        noiseReductionModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST) == true
+
     val supportsEdgeModeOff: Boolean =
         edgeModes?.contains(CameraMetadata.EDGE_MODE_OFF) == true
 

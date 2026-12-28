@@ -43,14 +43,14 @@ internal object PreviewGeometry {
 
     /**
      * Cover-fit scale for a rotated buffer inside a viewport: the shorter axis is filled and the
-     * longer one overflows (and is cropped), never stretched.
+     * longer one overflows (and is cropped), never stretched or letterboxed.
      */
     fun coverScale(rotatedAspect: Float, viewAspect: Float): FloatArray {
         if (rotatedAspect <= 0f || viewAspect <= 0f) return floatArrayOf(1f, 1f)
         return if (viewAspect > rotatedAspect) {
-            floatArrayOf(rotatedAspect / viewAspect, 1f)
-        } else {
             floatArrayOf(1f, viewAspect / rotatedAspect)
+        } else {
+            floatArrayOf(rotatedAspect / viewAspect, 1f)
         }
     }
 
@@ -60,6 +60,9 @@ internal object PreviewGeometry {
      * The sensor rotation is the right-most term, so it happens in the buffer's own frame, while
      * the cover scale, the front-camera mirror (`baseX` < 0) and the gyro-EIS offsets stay in
      * screen space.
+     *
+     * Pass `rotationDegrees = 0` when `SurfaceTexture.getTransformMatrix()` already delivers the
+     * stream in display orientation (as on the TECNO CM7).
      */
     fun buildMvp(
         out: FloatArray,
