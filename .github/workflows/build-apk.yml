@@ -62,10 +62,10 @@ jobs:
           gradle-home-cache-cleanup: true
 
       - name: Unit tests
-        run: ./gradlew --no-daemon --parallel=false --stacktrace testDebugUnitTest
+        run: ./gradlew --no-daemon --no-parallel --stacktrace testDebugUnitTest
 
       - name: Assemble debug APK
-        run: ./gradlew --no-daemon --parallel=false --stacktrace assembleDebug
+        run: ./gradlew --no-daemon --no-parallel --stacktrace assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
