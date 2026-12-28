@@ -436,14 +436,15 @@ class CameraGlRenderer(private val listener: Listener) {
     }
 
     private fun setupQuad() {
-        // Texture coordinates use the Android graphics convention (v = 0 is the top row of the
-        // image); SurfaceTexture.getTransformMatrix() converts them to GL texture space, so the
-        // buffer is never flipped on the Y axis.
+        // Standard OpenGL texture coordinates (v = 0 at the bottom, v = 1 at the top) are passed
+        // straight to SurfaceTexture.getTransformMatrix(), which already maps the camera buffer
+        // (stored top-down) onto this bottom-up UV space. Pre-flipping V here would double-flip
+        // the image.
         val quad = floatArrayOf(
-            -1f, -1f, 0f, 1f,
-            1f, -1f, 1f, 1f,
-            -1f, 1f, 0f, 0f,
-            1f, 1f, 1f, 0f
+            -1f, -1f, 0f, 0f,
+            1f, -1f, 1f, 0f,
+            -1f, 1f, 0f, 1f,
+            1f, 1f, 1f, 1f
         )
         quadBuffer = ByteBuffer.allocateDirect(quad.size * BYTES_PER_FLOAT)
             .order(ByteOrder.nativeOrder())

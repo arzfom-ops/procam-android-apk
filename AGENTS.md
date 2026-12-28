@@ -98,9 +98,9 @@ artifact `procam-debug-apk`.
 - The GL **encoder** surface is never rotated or mirrored: frames stay in sensor orientation and
   `MediaRecorder.setOrientationHint()` rotates the file. Rotating inside the landscape encoder
   surface would letterbox the video.
-- `CameraGlRenderer` quad uses the Android texcoord convention (`v = 0` = top row) plus
-  `getTransformMatrix()` as `uTexMatrix`; never add another Y flip — that is what made the preview
-  appear upside down.
+- `CameraGlRenderer` quad uses standard OpenGL texcoords (`v = 0` = bottom, `v = 1` = top) plus
+  `getTransformMatrix()` as `uTexMatrix`; never pre-flip V in the quad and never add a Y flip in
+  `ColorShaders` — either one double-flips the image and turns the preview upside down.
 - Encoder presentation timestamps must be **relative to the first frame** (`EncoderClock`). Feeding
   `SurfaceTexture.timestamp` (uptime ns) to `eglPresentationTimeANDROID` makes MediaRecorder write a
   ~1 hour duration for a 10 s clip. `EglCore.swapBuffers` treats `0` as a valid timestamp.
