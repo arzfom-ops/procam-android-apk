@@ -156,7 +156,8 @@ internal class EglCore {
 
     fun swapBuffers(surface: EGLSurface, timestampNanos: Long): Boolean {
         if (!isReady || surface == EGL14.EGL_NO_SURFACE) return false
-        if (timestampNanos > 0L) {
+        // 0 is a valid timestamp: it is the first frame of a recording (see CameraGlRenderer).
+        if (timestampNanos >= 0L) {
             try {
                 EGLExt.eglPresentationTimeANDROID(display, surface, timestampNanos)
             } catch (t: Throwable) {

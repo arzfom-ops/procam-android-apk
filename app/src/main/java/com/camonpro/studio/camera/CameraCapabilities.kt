@@ -38,13 +38,34 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
         characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.toList().orEmpty()
 
-    val supportsNoiseReductionOff: Boolean =
+    private val edgeModes: IntArray? =
+        characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+
+    private val noiseReductionModes: IntArray? =
         characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
-            ?.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF) == true
+
+    private val afModes: IntArray? =
+        characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+
+    val supportsNoiseReductionOff: Boolean =
+        noiseReductionModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF) == true
 
     val supportsEdgeModeOff: Boolean =
-        characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
-            ?.contains(CameraMetadata.EDGE_MODE_OFF) == true
+        edgeModes?.contains(CameraMetadata.EDGE_MODE_OFF) == true
+
+    /** Still-capture sharpness / denoise modes; a mode that is not advertised must never be sent. */
+    val supportsEdgeHighQuality: Boolean =
+        edgeModes?.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY) == true
+
+    val supportsNoiseReductionHighQuality: Boolean =
+        noiseReductionModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true
+
+    val supportsAutoFocus: Boolean = afModes?.any {
+        it == CameraMetadata.CONTROL_AF_MODE_AUTO ||
+            it == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
+            it == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO ||
+            it == CameraMetadata.CONTROL_AF_MODE_MACRO
+    } == true
 
     val supportsManualSensor: Boolean =
         characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
@@ -117,12 +138,19 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
 
     private val resolvedPresets = ConcurrentHashMap<String, ResolvedVideoConfig>()
 
-    fun resolveVideo(preset: VideoPreset): ResolvedVideoConfig =
-        resolvedPresets.getOrPut(preset.id) { resolve(preset) }
+    /**
+     * Negotiates [preset] for [aspect]: the advertised size is filtered to the requested ratio so
+     * the viewfinder, the recorder and the stills all share one geometry.
+     */
+    fun resolveVideo(
+        preset: VideoPreset,
+        aspect: AspectRatio = AspectRatio.RATIO_16_9
+    ): ResolvedVideoConfig =
+        resolvedPresets.getOrPut("${preset.id}#${aspect.name}") { resolve(preset, aspect) }
 
-    private fun resolve(preset: VideoPreset): ResolvedVideoConfig {
+    private fun resolve(preset: VideoPreset, aspect: AspectRatio): ResolvedVideoConfig {
         val candidates = videoSizes.ifEmpty { previewSizes }
-        val size = bestSize(candidates, preset.width, preset.height)
+        val size = bestSizeForAspect(candidates, aspect, preset.width, preset.height)
         if (preset.fps <= 30) {
             val range = fpsRangeFor(preset.fps)
             return ResolvedVideoConfig(preset, size, range.upper, range, highSpeed = false, degraded = false)
@@ -161,8 +189,23 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
             ?: bestSize(previewSizes.ifEmpty { videoSizes }, 1920, 1080)
     }
 
-    fun photoSize(): Size =
-        photoSizes.maxByOrNull { area(it) } ?: Size(1920, 1080)
+    /**
+     * Size of the OpenGL OES input surface. The video size is preferred so 4K recordings are fed by
+     * true 4K frames, but only when the sensor advertises it as a preview (SurfaceTexture) size —
+     * a MediaRecorder-only size would make `createCaptureSession()` reject the session.
+     */
+    fun glInputSizeFor(videoSize: Size): Size {
+        if (previewSizes.isEmpty()) return videoSize
+        if (previewSizes.any { it == videoSize }) return videoSize
+        return previewSizeFor(videoSize)
+    }
+
+    fun photoSize(aspect: AspectRatio): Size {
+        val matching = photoSizes.filter { aspectMatches(it, aspect) }
+        return matching.maxByOrNull { area(it) }
+            ?: photoSizes.maxByOrNull { area(it) }
+            ?: Size(1920, 1080)
+    }
 
     /** Aspect ratio (width / height) the preview must be displayed with on a portrait screen. */
     fun displayAspectFor(previewSize: Size): Float =
@@ -270,5 +313,38 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
             ?: candidates.first()
     }
 
+    /**
+     * Largest advertised size with the requested [aspect] that does not exceed the preset's pixel
+     * count; when the device only offers a different ratio, the closest size wins so the request
+     * can never fail.
+     */
+    private fun bestSizeForAspect(
+        candidates: List<Size>,
+        aspect: AspectRatio,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Size {
+        if (candidates.isEmpty()) return Size(targetWidth, targetHeight)
+        val matching = candidates.filter { aspectMatches(it, aspect) }
+        if (matching.isEmpty()) return bestSize(candidates, targetWidth, targetHeight)
+        val targetArea = area(Size(targetWidth, targetHeight))
+        return matching.filter { area(it) <= targetArea }.maxByOrNull { area(it) }
+            ?: matching.minByOrNull { area(it) }
+            ?: matching.first()
+    }
+
+    /** Compares the long/short side ratio so portrait and landscape entries both match. */
+    private fun aspectMatches(size: Size, aspect: AspectRatio): Boolean {
+        val longSide = maxOf(size.width, size.height).toDouble()
+        val shortSide = minOf(size.width, size.height).toDouble()
+        if (shortSide <= 0.0) return false
+        return abs(longSide / shortSide - aspect.ratio) < ASPECT_TOLERANCE
+    }
+
     private fun area(size: Size): Long = size.width.toLong() * size.height.toLong()
+
+    private companion object {
+        /** 4:3 and 16:9 must not catch 16:10 or 5:4 buffers. */
+        const val ASPECT_TOLERANCE = 0.03
+    }
 }

@@ -142,6 +142,48 @@ dengan `GyroStabilizer`.
 **Catatan batasan.** Foto JPEG/RAW masih memakai jalur Camera2 langsung (belum melewati shader);
 grading foto GPU dan RAW+JPEG menyusul sesuai PRD.
 
+## 3d. Fase 3.5 — Orientasi, Durasi Rekaman, Rasio & Kualitas Foto
+
+Perbaikan dari uji lapangan di TECNO CM7 (Android 16 / SDK 36).
+
+**1. Orientasi preview & video.** `PreviewGeometry` (murni Kotlin, diuji unit) menghitung rotasi
+searah jarum jam yang dibutuhkan buffer sensor: `sensorOrientation - displayRotation` untuk kamera
+belakang dan `sensorOrientation + displayRotation` untuk kamera depan (mirror diterapkan setelah
+rotasi, di ruang layar — konvensi yang sama dengan `Camera.setDisplayOrientation()`).
+`CameraGlRenderer` menyusun `MVP = Rz(EIS roll) · T(pan) · S(cover, mirror) · Rz(-rotasi)`:
+`SurfaceTexture.getTransformMatrix()` tetap menjadi `uTexMatrix` (tidak ada flip Y tambahan —
+kuad memakai konvensi `v = 0` di baris atas gambar), sedangkan rotasi ada di suku paling kanan
+sehingga terjadi di frame buffer sensor. Encoder **tidak** dirotasi dan **tidak** dimirror: frame
+ditulis dalam orientasi sensor dan `MediaRecorder.setOrientationHint()` (dihitung ulang saat
+`startRecording()`) yang memutar file saat diputar, baik di jalur GL maupun DIRECT.
+
+**2. Durasi rekaman.** `EncoderClock` mengubah `SurfaceTexture.timestamp` (CLOCK_MONOTONIC sejak
+boot) menjadi waktu relatif terhadap frame pertama rekaman, selalu naik minimal 1 ns. Sebelumnya
+nilai uptime langsung dikirim ke `EGLExt.eglPresentationTimeANDROID`, sehingga MediaRecorder
+menuliskan durasi ~1 jam (`59:39:08`) untuk klip 10 detik. Clock di-reset di
+`createEncoderSurfaceLocked()`, `releaseEncoderLocked()` dan saat encoder diaktifkan.
+
+**3. Rasio 4:3 / 16:9.** `AspectRatio` (`RATIO_4_3`, `RATIO_16_9`) ditoggle dari bar atas.
+`CameraCapabilities.resolveVideo(preset, aspect)` + `photoSize(aspect)` memilih ukuran dari
+`StreamConfigurationMap` yang cocok dengan rasio aktif (toleransi 3%, tidak pernah melebihi luas
+preset), `previewSizeFor()` menjaga rasio yang sama untuk viewfinder, dan
+`glInputSizeFor()` memakai ukuran video bila sensor mengiklankannya sebagai ukuran preview
+(agar rekaman 4K tetap 4K) atau jatuh ke ukuran preview terdekat. Container Compose
+(`viewfinderModifier`) memakai `Modifier.aspectRatio(3f/4f | 9f/16f)` sehingga preview, grid 3x3
+dan horizon level berbagi satu persegi viewfinder yang proporsional. Mode Video otomatis memakai
+16:9; mode Foto memakai 4:3 sebagai default.
+
+**4. Kualitas foto.** Permintaan `TEMPLATE_STILL_CAPTURE` tidak lagi mewarisi profil ISP "flat"
+preview (`NOISE_REDUCTION_MODE_OFF`/`EDGE_MODE_OFF`). `applyStillQuality()` memasang
+`EDGE_MODE_HIGH_QUALITY` dan `NOISE_REDUCTION_MODE_HIGH_QUALITY` (hanya jika diiklankan
+`EDGE_AVAILABLE_EDGE_MODES`/`NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES`),
+`COLOR_CORRECTION_MODE_HIGH_QUALITY`, `TONEMAP_MODE_HIGH_QUALITY`, `CONTROL_MODE_AUTO`, dan
+`JPEG_QUALITY = 98`; bila perangkat menolak, permintaan diulang tanpa mode high-quality. Fokus
+dikunci lebih dulu: `startPrecapture()` mengirim `CONTROL_AF_TRIGGER_START` +
+`CONTROL_AE_PRECAPTURE_TRIGGER_START` dan baru memanggil `capture()` setelah
+`CONTROL_AF_STATE_FOCUSED_LOCKED`/`NOT_FOCUSED_LOCKED` atau timeout 1,5 detik. Fast-shutter hint
+di-reset sebelum memotret agar AE tidak dalam keadaan terkunci.
+
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 
 Seluruh proses *compile* APK dijalankan di server cloud menggunakan **GitHub Actions**:
