@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
@@ -506,18 +507,20 @@ private fun ColorEnginePanel(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
                 text = "STAB",
                 style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.55f)
+                color = Color.White.copy(alpha = 0.75f)
             )
+            val hasHwStab = state.oisAvailable || state.videoStabilizationAvailable
             StabilizationMode.entries.forEach { mode ->
+                val chipEnabled = state.ready && (mode != StabilizationMode.OIS || hasHwStab)
                 ToggleChip(
                     label = mode.chipLabel,
-                    selected = state.stabilization == mode,
-                    enabled = state.ready,
+                    selected = state.stabilization == mode && chipEnabled,
+                    enabled = chipEnabled,
                     onClick = { viewModel.selectStabilization(mode) }
                 )
             }
@@ -525,7 +528,10 @@ private fun ColorEnginePanel(
             Text(
                 text = engineBadge(state),
                 style = MaterialTheme.typography.labelSmall,
-                color = Accent
+                color = Accent,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -539,7 +545,7 @@ private fun engineBadge(state: CameraUiState): String {
         else -> "NO-HW"
     }
     return if (state.stabilization == StabilizationMode.SMOOTH) {
-        "GL · ${state.colorProfile.chipLabel} · $hardware+EIS 12%"
+        "GL · ${state.colorProfile.chipLabel} · $hardware+EIS"
     } else {
         "GL · ${state.colorProfile.chipLabel} · $hardware"
     }

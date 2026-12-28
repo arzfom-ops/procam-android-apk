@@ -140,7 +140,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        override fun onRecordingStopped(uri: Uri?, durationMs: Long) {
+        override fun onRecordingStopped(uri: Uri?, durationMs: Long, failureReason: String?) {
             timerJob?.cancel()
             timerJob = null
             _state.update { it.copy(isRecording = false, recordingElapsedMs = 0L) }
@@ -148,7 +148,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (uri != null) {
                     "Video ${formatDuration(durationMs)} tersimpan di Galeri"
                 } else {
-                    "Rekaman terlalu singkat / dibatalkan"
+                    failureReason ?: "Rekaman terlalu singkat / dibatalkan"
                 }
             )
         }

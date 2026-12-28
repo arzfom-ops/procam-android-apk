@@ -66,7 +66,8 @@ object ColorShaders {
             color += vec3(uShadowDepth * (1.0 - smoothstep(0.0, 0.45, luma)));
             color = shoulder(color, uHighlightSoftness);
 
-            color = mix(vec3(luma), color, uSaturation * (1.0 - 0.25 * skin));
+            float postLuma = dot(max(color, vec3(0.0)), LUMA);
+            color = mix(vec3(postLuma), color, uSaturation * (1.0 - 0.25 * skin));
             color = color * uGain + vec3(uLift);
             gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
         }

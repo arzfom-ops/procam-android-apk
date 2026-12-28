@@ -131,6 +131,9 @@ class CameraGlRenderer(private val listener: Listener) {
     private var encoderWidth = 0
     private var encoderHeight = 0
 
+    @Volatile
+    private var encoderFrames = 0L
+
     /**
      * Clock origin of the running recording; `SurfaceTexture.timestamp` counts nanoseconds since
      * boot and must never reach `eglPresentationTimeANDROID` as-is (see [EncoderClock]).
@@ -575,7 +578,7 @@ class CameraGlRenderer(private val listener: Listener) {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             composePreviewMatrix(mvpMatrix)
             drawQuad(mvpMatrix, grade)
-            egl.swapBuffers(outputEglSurface, timestamp)
+            egl.swapBuffers(outputEglSurface, -1L)
         }
 
         if (encoderActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
@@ -584,7 +587,14 @@ class CameraGlRenderer(private val listener: Listener) {
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 composeEncoderMatrix(mvpMatrix)
                 drawQuad(mvpMatrix, grade)
-                egl.swapBuffers(encoderEglSurface, encoderClock.presentationTime(timestamp))
+                val pts = encoderClock.presentationTime(timestamp)
+                if (egl.swapBuffers(encoderEglSurface, pts)) {
+                    encoderFrames += 1L
+                } else {
+                    Log.w(TAG, "encoder swapBuffers failed at pts=$pts")
+                }
+            } else {
+                Log.w(TAG, "makeCurrent(encoderEglSurface) failed")
             }
             egl.makeCurrent(target)
         }
@@ -593,6 +603,10 @@ class CameraGlRenderer(private val listener: Listener) {
     /**
      * Cover-fit the camera aspect into the SurfaceView viewport, upright for the current display
      * rotation and mirrored X for the front lens.
+     *
+     * `SurfaceTexture.getTransformMatrix()` already delivers the Camera2 stream upright on the
+     * TECNO CM7, so only the display aspect (swapped on quarter turns) and front-camera mirror are
+     * applied in `uMvp` — rotating again by `sensorOrientation` turns the preview sideways.
      */
     private fun composePreviewMatrix(out: FloatArray) {
         val rotation = PreviewGeometry.rotationDegrees(
@@ -607,7 +621,7 @@ class CameraGlRenderer(private val listener: Listener) {
             out = out,
             baseX = if (mirrorPreview) -scale[0] else scale[0],
             baseY = scale[1],
-            rotationDegrees = rotation
+            rotationDegrees = 0
         )
     }
 

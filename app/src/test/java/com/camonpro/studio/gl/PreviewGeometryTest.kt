@@ -50,8 +50,8 @@ class PreviewGeometryTest {
     fun `cover scale keeps the rotated aspect on a tall phone`() {
         // 20:9 phone (1080 x 2400) with a 16:9 sensor buffer held portrait
         val scale = PreviewGeometry.coverScale(9f / 16f, 1080f / 2400f)
-        assertEquals(1f, scale[0], EPS)
-        assertEquals(0.8f, scale[1], EPS)
+        assertEquals(1.25f, scale[0], EPS)
+        assertEquals(1f, scale[1], EPS)
         assertEquals(9f / 16f, (1080f * scale[0]) / (2400f * scale[1]), EPS)
     }
 
@@ -59,8 +59,8 @@ class PreviewGeometryTest {
     fun `cover scale keeps the rotated aspect on a wide viewfinder`() {
         // 4:3 screen (1080 x 1440) with the same portrait 16:9 buffer
         val scale = PreviewGeometry.coverScale(9f / 16f, 3f / 4f)
-        assertEquals(0.75f, scale[0], EPS)
-        assertEquals(1f, scale[1], EPS)
+        assertEquals(1f, scale[0], EPS)
+        assertEquals(4f / 3f, scale[1], EPS)
         assertEquals(9f / 16f, (1080f * scale[0]) / (1440f * scale[1]), EPS)
     }
 

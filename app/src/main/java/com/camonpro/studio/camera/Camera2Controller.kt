@@ -60,7 +60,7 @@ class Camera2Controller(
         fun onPhotoCaptureState(capturing: Boolean)
         fun onPhotoSaved(uri: Uri)
         fun onRecordingStarted()
-        fun onRecordingStopped(uri: Uri?, durationMs: Long)
+        fun onRecordingStopped(uri: Uri?, durationMs: Long, failureReason: String? = null)
 
         /** Live level from MediaRecorder.maxAmplitude while recording (level 0..1, dBFS). */
         fun onAudioLevel(level: Float, db: Float) = Unit
@@ -1004,21 +1004,24 @@ class Camera2Controller(
         config: ResolvedVideoConfig,
         pending: MediaStoreSaver.PendingVideo
     ): MediaRecorder {
+        closeRecordingPfd()
         val descriptor = if (pending.file == null) {
             context.contentResolver.openFileDescriptor(pending.uri, "rw")
         } else {
             null
         }
-        try {
-            return try {
+        recordingPfd = descriptor
+        return try {
+            try {
                 buildRecorder(config, pending, descriptor?.fileDescriptor, useHevc = config.preset.hevc)
             } catch (t: Throwable) {
                 if (!config.preset.hevc) throw t
                 Log.w(TAG, "HEVC encoder unavailable, falling back to H.264", t)
                 buildRecorder(config, pending, descriptor?.fileDescriptor, useHevc = false)
             }
-        } finally {
-            descriptor?.close()
+        } catch (t: Throwable) {
+            closeRecordingPfd()
+            throw t
         }
     }
 
@@ -1033,41 +1036,48 @@ class Camera2Controller(
         } else {
             MediaRecorder()
         }
-        return recorder.apply {
-            setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
-            // Lock audio to the selected external mic (TNW A30) instead of the built-in one.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                audioRouter?.preferredInputDevice()?.let { device ->
-                    runCatching { setPreferredDevice(device) }
-                        .onFailure { Log.w(TAG, "setPreferredDevice failed", it) }
+        try {
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                // Lock audio to the selected external mic (TNW A30) instead of the built-in one.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    audioRouter?.preferredInputDevice()?.let { device ->
+                        runCatching { setPreferredDevice(device) }
+                            .onFailure { Log.w(TAG, "setPreferredDevice failed", it) }
+                    }
                 }
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                if (fileDescriptor != null) {
+                    setOutputFile(fileDescriptor)
+                } else {
+                    setOutputFile(pending.file!!.absolutePath)
+                }
+                setVideoEncodingBitRate(config.preset.bitrate)
+                setVideoFrameRate(config.fps)
+                setVideoSize(config.size.width, config.size.height)
+                setVideoEncoder(
+                    if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264
+                )
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(128_000)
+                setAudioSamplingRate(48_000)
+                setOrientationHint(jpegOrientation())
+                prepare()
             }
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            if (fileDescriptor != null) {
-                setOutputFile(fileDescriptor)
-            } else {
-                setOutputFile(pending.file!!.absolutePath)
-            }
-            setVideoEncodingBitRate(config.preset.bitrate)
-            setVideoFrameRate(config.fps)
-            setVideoSize(config.size.width, config.size.height)
-            setVideoEncoder(
-                if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264
-            )
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioEncodingBitRate(128_000)
-            setAudioSamplingRate(48_000)
-            setOrientationHint(jpegOrientation())
-            prepare()
+            return recorder
+        } catch (t: Throwable) {
+            runCatching { recorder.reset() }
+            runCatching { recorder.release() }
+            throw t
         }
     }
 
     private fun stopRecordingInternal() {
         cameraHandler.removeCallbacks(amplitudePoll)
-        glRenderer?.setEncoderEnabled(false)
         val recorder = mediaRecorder
         val pending = pendingVideo
+        val usedGl = encoderUsesGl
         val duration = if (recording) SystemClock.elapsedRealtime() - recordingStartMs else 0L
         recording = false
         try {
@@ -1075,44 +1085,69 @@ class Camera2Controller(
         } catch (t: Throwable) {
             Log.w(TAG, "stopRepeating during record stop failed", t)
         }
+        // Drain any in-flight GL swapBuffers() before tearing down the MediaRecorder surface.
+        if (usedGl) {
+            glRenderer?.pauseEncoderAndWait()
+        } else {
+            glRenderer?.setEncoderEnabled(false)
+        }
+        val glFrames = if (usedGl) glRenderer?.encoderFrameCount() ?: 0L else -1L
         var stoppedCleanly = true
+        var failureReason: String? = null
         if (recorder != null) {
             try {
                 recorder.stop()
             } catch (t: Throwable) {
-                Log.e(TAG, "MediaRecorder.stop failed", t)
+                Log.e(TAG, "MediaRecorder.stop failed (duration=${duration}ms, glFrames=$glFrames)", t)
                 stoppedCleanly = false
+                failureReason = if (usedGl && glFrames == 0L) {
+                    "Gagal menyimpan: encoder OpenGL tidak menerima frame"
+                } else {
+                    "Gagal menyimpan video (${t.message ?: t.javaClass.simpleName})"
+                }
             }
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
         }
         mediaRecorder = null
+        closeRecordingPfd()
         pendingVideo = null
         releaseGlEncoder()
         var uri: Uri? = null
         if (pending != null) {
             uri = if (stoppedCleanly && duration >= MIN_RECORDING_MS) {
                 runCatching { MediaStoreSaver.finalizeVideo(context, pending) }
-                    .onFailure { Log.e(TAG, "finalizeVideo failed", it) }
+                    .onFailure {
+                        Log.e(TAG, "finalizeVideo failed", it)
+                        failureReason = "Gagal memfinalisasi video di MediaStore"
+                    }
                     .getOrNull()
             } else {
+                if (failureReason == null && duration < MIN_RECORDING_MS) {
+                    failureReason = "Rekaman terlalu singkat / dibatalkan"
+                }
                 MediaStoreSaver.discardVideo(context, pending)
                 null
             }
         }
-        notifyMain { listener.onRecordingStopped(uri, duration) }
+        notifyMain { listener.onRecordingStopped(uri, duration, failureReason) }
         audioRouter?.resumeMeter()
         createPreviewSession()
     }
 
     private fun failRecording(message: String) {
         cameraHandler.removeCallbacks(amplitudePoll)
-        glRenderer?.setEncoderEnabled(false)
+        if (encoderUsesGl) {
+            glRenderer?.pauseEncoderAndWait()
+        } else {
+            glRenderer?.setEncoderEnabled(false)
+        }
         mediaRecorder?.let { recorder ->
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
         }
         mediaRecorder = null
+        closeRecordingPfd()
         pendingVideo?.let { MediaStoreSaver.discardVideo(context, it) }
         pendingVideo = null
         recording = false
@@ -1120,6 +1155,11 @@ class Camera2Controller(
         audioRouter?.resumeMeter()
         notifyMain { listener.onError(message) }
         createPreviewSession()
+    }
+
+    private fun closeRecordingPfd() {
+        runCatching { recordingPfd?.close() }
+        recordingPfd = null
     }
 
     private fun releaseGlEncoder() {
@@ -1255,8 +1295,19 @@ class Camera2Controller(
     }
 
     private fun applyProcessing(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
-        if (caps.supportsNoiseReductionOff) {
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+        when {
+            caps.supportsNoiseReductionMinimal -> builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+            )
+            caps.supportsNoiseReductionFast -> builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_FAST
+            )
+            caps.supportsNoiseReductionOff -> builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_OFF
+            )
         }
         if (caps.supportsEdgeModeOff) {
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
