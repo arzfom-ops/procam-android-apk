@@ -56,6 +56,25 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val awbLockAvailable: Boolean =
         characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
 
+    /** Non-null when the lens reports optical stabilisation at all. */
+    private val oisModes: IntArray? =
+        characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+
+    private val videoStabilizationModes: IntArray? =
+        characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+
+    val hasOpticalStabilizationKey: Boolean
+        get() = oisModes != null
+
+    val supportsOpticalStabilization: Boolean =
+        oisModes?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+
+    val hasVideoStabilizationKey: Boolean
+        get() = videoStabilizationModes != null
+
+    val supportsVideoStabilization: Boolean =
+        videoStabilizationModes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+
     private val aeCompensationRange: Range<Int>? =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
 
@@ -208,6 +227,20 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     }
 
     fun clampManual(settings: ManualSettings): ManualSettings = settings.clampTo(manualProfile())
+
+    /** Full ISO range advertised by the sensor, used by the fast-shutter hint for its headroom check. */
+    val isoRange: IntRange
+        get() = sensitivityRange?.let { it.lower..it.upper } ?: (100..3200)
+
+    /**
+     * Shutter time the fast-shutter hint aims for when [StabilizationMode.SMOOTH] is active in AUTO:
+     * half a frame interval (1/60 s at 30 fps) keeps gyro-EIS free of motion blur. Clamped to the
+     * sensor range so the request can never be rejected.
+     */
+    fun fastShutterTarget(fps: Int): Long {
+        val rate = fps.coerceIn(24, 240)
+        return clampShutter(1_000_000_000L / (rate.toLong() * 2L))
+    }
 
     /** EV compensation is expressed in steps of CONTROL_AE_COMPENSATION_STEP. */
     fun evIndexFor(ev: Float): Int {

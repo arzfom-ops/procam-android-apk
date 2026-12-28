@@ -11,6 +11,8 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.net.Uri
@@ -22,16 +24,28 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.WindowManager
 import com.camonpro.studio.audio.AudioRouting
-import kotlin.math.log10
+import com.camonpro.studio.gl.CameraGlRenderer
+import com.camonpro.studio.gl.ColorProfile
 import com.camonpro.studio.storage.MediaStoreSaver
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 /**
  * Owns Camera2 for a single camera at a time: preview, still capture and video recording.
  * All camera calls run on one HandlerThread; results are posted back to the main thread so the
  * UI never touches Camera2 objects directly.
+ *
+ * Two preview pipelines exist:
+ * - **OpenGL** ([attachGlPreview]): Camera2 renders into `CameraGlRenderer`, which applies the
+ *   colour shader and the gyro-EIS matrix before drawing to the `SurfaceView` *and* to the
+ *   `MediaRecorder` input surface.
+ * - **Direct** ([attachPreview]): Camera2 writes straight into a `TextureView`. Used as the safe
+ *   fallback when EGL, the shader or the encoder surface cannot be created (low memory devices).
  */
 @Suppress("DEPRECATION")
 class Camera2Controller(
@@ -52,6 +66,12 @@ class Camera2Controller(
         fun onAudioLevel(level: Float, db: Float) = Unit
         fun onNotice(message: String)
         fun onError(message: String)
+
+        /** Pipeline/stabilisation actually running; also fired after a GL fallback. */
+        fun onEngineState(pipeline: PreviewPipeline, stabilization: StabilizationMode) = Unit
+
+        /** OpenGL is unavailable — the UI must swap back to the TextureView preview. */
+        fun onGlFallback(message: String) = Unit
     }
 
     private val cameraManager =
@@ -60,9 +80,19 @@ class Camera2Controller(
     private val cameraThread = HandlerThread("CamonPro-Camera").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
 
+    private val gyroStabilizer = GyroStabilizer(context)
+
     private var textureView: TextureView? = null
     private var previewSurface: Surface? = null
     private var surfaceReady = false
+
+    private var glView: SurfaceView? = null
+    private var glHolderCallback: SurfaceHolder.Callback? = null
+    private var glRenderer: CameraGlRenderer? = null
+    private var glOutputAttached = false
+    private var glOutputWidth = 0
+    private var glOutputHeight = 0
+    private var useGlPipeline = false
 
     private var cameraId: String? = null
     private var cameraDevice: CameraDevice? = null
@@ -72,6 +102,8 @@ class Camera2Controller(
     private var preset: VideoPreset = CameraPresets.DEFAULT_PRESET
     private var mode: CaptureMode = CaptureMode.PHOTO
     private var manual: ManualSettings = ManualSettings()
+    private var colorProfile: ColorProfile = ColorProfile.NATURAL
+    private var stabilization: StabilizationMode = StabilizationMode.OIS
 
     private var photoReader: ImageReader? = null
     private var capturingPhoto = false
@@ -81,8 +113,12 @@ class Camera2Controller(
     private var recordingStartMs = 0L
     private var recording = false
     private var highSpeedSession = false
+    private var encoderUsesGl = false
 
     private var released = false
+
+    /** Set by the fast-shutter hint when AE picked a shutter slow enough to blur gyro-EIS. */
+    private val fastShutter = FastShutterState()
 
     /** Polls MediaRecorder.maxAmplitude so the audio meter keeps moving during a recording. */
     private val amplitudePoll = object : Runnable {
@@ -103,7 +139,10 @@ class Camera2Controller(
 
     // ---------------------------------------------------------------- public API
 
+    /** Direct TextureView path — no GPU colour grading, used as the OpenGL fallback. */
     fun attachPreview(view: TextureView) {
+        useGlPipeline = false
+        releaseGlEngine()
         textureView = view
         view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(
@@ -117,6 +156,7 @@ class Camera2Controller(
                 surfaceReady = true
                 cameraHandler.post {
                     if (released) return@post
+                    updateGyroState()
                     if (cameraDevice != null) createPreviewSession() else openInternal(currentIdOrDefault())
                 }
             }
@@ -140,6 +180,58 @@ class Camera2Controller(
         }
     }
 
+    /** OpenGL path: colour grading and gyro-EIS happen on the GPU for preview *and* encoder. */
+    fun attachGlPreview(view: SurfaceView) {
+        useGlPipeline = true
+        textureView = null
+        previewSurface?.release()
+        previewSurface = null
+        glView = view
+        val renderer = ensureGlRenderer()
+        renderer.setColorProfile(colorProfile)
+
+        val callback = object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                cameraHandler.post { onGlOutputAvailable(holder) }
+            }
+
+            override fun surfaceChanged(
+                holder: SurfaceHolder,
+                format: Int,
+                width: Int,
+                height: Int
+            ) {
+                cameraHandler.post {
+                    glOutputWidth = width
+                    glOutputHeight = height
+                    glRenderer?.updateOutputSize(width, height)
+                    onGlOutputAvailable(holder)
+                }
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                cameraHandler.post {
+                    glOutputAttached = false
+                    surfaceReady = false
+                    glRenderer?.detachOutput()
+                    closeSession()
+                }
+            }
+        }
+        glHolderCallback = callback
+        view.holder.addCallback(callback)
+
+        cameraHandler.post {
+            if (released) return@post
+            updateGyroState()
+            if (view.holder.surface?.isValid == true) {
+                onGlOutputAvailable(view.holder)
+            } else if (cameraDevice == null) {
+                openInternal(currentIdOrDefault())
+            }
+        }
+    }
+
     fun open() {
         cameraHandler.post {
             if (released) return@post
@@ -150,6 +242,9 @@ class Camera2Controller(
     fun pause() {
         cameraHandler.post {
             if (recording) stopRecordingInternal()
+            gyroStabilizer.setEnabled(false)
+            glRenderer?.setEncoderEnabled(false)
+            glRenderer?.releaseEncoder()
             closeSession()
             cameraDevice?.close()
             cameraDevice = null
@@ -169,6 +264,8 @@ class Camera2Controller(
             previewSurface = null
             surfaceReady = false
             textureView = null
+            releaseGlEngine()
+            gyroStabilizer.release()
         }
         cameraThread.quitSafely()
     }
@@ -194,7 +291,37 @@ class Camera2Controller(
         cameraHandler.post {
             if (manual == settings) return@post
             manual = settings
+            fastShutter.reset()
             refreshRepeatingRequest()
+        }
+    }
+
+    /** Switches the GPU colour grade; uniforms only, no session restart. */
+    fun setColorProfile(profile: ColorProfile) {
+        cameraHandler.post {
+            if (colorProfile == profile) return@post
+            colorProfile = profile
+            glRenderer?.setColorProfile(profile)
+            if (!useGlPipeline && profile != ColorProfile.NATURAL) {
+                notifyMain { listener.onNotice("Profil warna ${profile.chipLabel} butuh mesin OpenGL") }
+            }
+        }
+    }
+
+    /** OFF / OIS / OIS + gyro-EIS. Also drives the gyroscope registration. */
+    fun setStabilization(newMode: StabilizationMode) {
+        cameraHandler.post {
+            if (stabilization == newMode) return@post
+            stabilization = newMode
+            fastShutter.reset()
+            updateGyroState()
+            refreshRepeatingRequest()
+            if (newMode == StabilizationMode.SMOOTH && !useGlPipeline) {
+                notifyMain {
+                    listener.onNotice("Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware")
+                }
+            }
+            notifyMain { listener.onEngineState(currentPipeline(), stabilization) }
         }
     }
 
@@ -217,7 +344,8 @@ class Camera2Controller(
         cameraHandler.post {
             if (mode != CaptureMode.PHOTO || recording || capturingPhoto) return@post
             val device = cameraDevice ?: return@post
-            val preview = previewSurface ?: return@post
+            closeSession()
+            val preview = previewTargetSurface() ?: return@post
             val caps = capabilities ?: return@post
             val size = caps.photoSize()
             try {
@@ -226,7 +354,6 @@ class Camera2Controller(
                 photoReader = reader
                 capturingPhoto = true
                 notifyMain { listener.onPhotoCaptureState(true) }
-                closeSession()
                 device.createCaptureSession(
                     listOf(preview, reader.surface),
                     object : CameraCaptureSession.StateCallback() {
@@ -270,7 +397,8 @@ class Camera2Controller(
         cameraHandler.post {
             if (recording || capturingPhoto) return@post
             val device = cameraDevice ?: return@post
-            val preview = previewSurface ?: return@post
+            closeSession()
+            val preview = previewTargetSurface() ?: return@post
             val caps = capabilities ?: return@post
             val config = caps.resolveVideo(preset)
             if (config.degraded) {
@@ -287,8 +415,33 @@ class Camera2Controller(
                 pendingVideo = pending
                 val recorder = prepareRecorder(config, pending)
                 mediaRecorder = recorder
-                closeSession()
-                val surfaces = listOf(preview, recorder.surface)
+
+                // GPU encode path: the encoder surface is fed by the shader. High-speed constrained
+                // sessions only accept one preview + one record surface, so they stay direct.
+                val renderer = if (useGlPipeline) glRenderer else null
+                encoderUsesGl = renderer != null && !config.highSpeed &&
+                    renderer.prepareEncoder(
+                        recorder.surface,
+                        config.size.width,
+                        config.size.height
+                    )
+                if (useGlPipeline && !encoderUsesGl) {
+                    notifyMain {
+                        listener.onNotice(
+                            if (config.highSpeed) {
+                                "High-speed: rekaman langsung tanpa color/EIS shader"
+                            } else {
+                                "Encoder OpenGL sibuk — rekaman memakai surface langsung"
+                            }
+                        )
+                    }
+                }
+
+                val surfaces = if (encoderUsesGl) {
+                    listOf(preview)
+                } else {
+                    listOf(preview, recorder.surface)
+                }
                 if (config.highSpeed) {
                     device.createConstrainedHighSpeedCaptureSession(
                         surfaces,
@@ -309,7 +462,7 @@ class Camera2Controller(
                                     cameraHandler.post(amplitudePoll)
                                     val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                         addTarget(preview)
-                                        addTarget(recorder.surface)
+                                        if (!encoderUsesGl) addTarget(recorder.surface)
                                         applyRecordSettings(this, config)
                                     }.build()
                                     constrained.setRepeatingBurst(
@@ -339,14 +492,19 @@ class Camera2Controller(
                                     recorder.start()
                                     recordingStartMs = SystemClock.elapsedRealtime()
                                     recording = true
+                                    if (encoderUsesGl) glRenderer?.setEncoderEnabled(true)
                                     notifyMain { listener.onRecordingStarted() }
                                     cameraHandler.post(amplitudePoll)
                                     val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                         addTarget(preview)
-                                        addTarget(recorder.surface)
+                                        if (!encoderUsesGl) addTarget(recorder.surface)
                                         applyRecordSettings(this, config)
                                     }.build()
-                                    session.setRepeatingRequest(request, null, cameraHandler)
+                                    session.setRepeatingRequest(
+                                        request,
+                                        fastShutterCallback,
+                                        cameraHandler
+                                    )
                                 } catch (t: Throwable) {
                                     Log.e(TAG, "Recording failed", t)
                                     failRecording("Rekaman gagal dimulai")
@@ -385,7 +543,13 @@ class Camera2Controller(
             cameraId = targetId
             val config = caps.resolveVideo(preset)
             publishPreviewLayout(caps, config.size)
-            notifyMain { listener.onCameraReady(caps) }
+            glRenderer?.setMirrorPreview(
+                caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+            )
+            notifyMain {
+                listener.onCameraReady(caps)
+                listener.onEngineState(currentPipeline(), stabilization)
+            }
             cameraManager.openCamera(targetId, deviceCallback, cameraHandler)
         } catch (e: CameraAccessException) {
             notifyMain { listener.onError("Kamera $targetId tidak dapat dibuka (${e.reason})") }
@@ -417,10 +581,13 @@ class Camera2Controller(
     }
 
     private fun createPreviewSession() {
+        if (released || !surfaceReady) return
         val device = cameraDevice ?: return
-        val preview = previewSurface ?: return
         val caps = capabilities ?: return
+        // Close first: a preset change recreates the OES SurfaceTexture, and the camera must not
+        // still be writing into the old buffer queue while it is released.
         closeSession()
+        val preview = previewTargetSurface() ?: return
         try {
             device.createCaptureSession(
                 listOf(preview),
@@ -433,7 +600,7 @@ class Camera2Controller(
                                     addTarget(preview)
                                     applyPreviewSettings(this, caps)
                                 }.build(),
-                                null,
+                                fastShutterCallback,
                                 cameraHandler
                             )
                         } catch (t: Throwable) {
@@ -467,6 +634,148 @@ class Camera2Controller(
         }
         session = null
         highSpeedSession = false
+    }
+
+    // ---------------------------------------------------------------- OpenGL pipeline
+
+    private fun currentPipeline(): PreviewPipeline =
+        if (useGlPipeline && glRenderer != null) PreviewPipeline.GL else PreviewPipeline.DIRECT
+
+    private fun ensureGlRenderer(): CameraGlRenderer {
+        glRenderer?.let { return it }
+        val renderer = CameraGlRenderer(object : CameraGlRenderer.Listener {
+            override fun onGlFailure(message: String) {
+                cameraHandler.post { fallbackToDirect(message) }
+            }
+        })
+        renderer.start()
+        glRenderer = renderer
+        return renderer
+    }
+
+    /** Surface Camera2 must render into for the active pipeline. */
+    private fun previewTargetSurface(): Surface? {
+        if (!useGlPipeline) return previewSurface
+        val caps = capabilities ?: return null
+        val renderer = glRenderer
+        if (renderer == null) {
+            scheduleGlFallback("Mesin OpenGL tidak tersedia")
+            return null
+        }
+        val config = caps.resolveVideo(preset)
+        val surface = renderer.requestInputSurface(config.size.width, config.size.height)
+        if (surface == null) {
+            scheduleGlFallback("Surface OpenGL tidak dapat dibuat (memori GPU penuh?)")
+            return null
+        }
+        return surface
+    }
+
+    private fun onGlOutputAvailable(holder: SurfaceHolder) {
+        if (released || !useGlPipeline) return
+        val surface = holder.surface ?: return
+        if (!surface.isValid) return
+        val renderer = glRenderer ?: return
+        if (!glOutputAttached) {
+            glOutputAttached = true
+            val width = glOutputWidth.takeIf { it > 0 } ?: holder.surfaceFrame.width()
+            val height = glOutputHeight.takeIf { it > 0 } ?: holder.surfaceFrame.height()
+            glOutputWidth = width
+            glOutputHeight = height
+            renderer.attachOutput(surface, width, height)
+        }
+        surfaceReady = true
+        when {
+            cameraDevice == null -> openInternal(currentIdOrDefault())
+            session == null -> createPreviewSession()
+        }
+    }
+
+    private fun scheduleGlFallback(message: String) {
+        notifyMain { listener.onNotice(message) }
+        cameraHandler.post { fallbackToDirect(message) }
+    }
+
+    private fun fallbackToDirect(message: String) {
+        if (!useGlPipeline || released) return
+        useGlPipeline = false
+        surfaceReady = false
+        closeSession()
+        cameraDevice?.close()
+        cameraDevice = null
+        releaseGlEngine()
+        notifyMain {
+            listener.onGlFallback(message)
+            listener.onEngineState(PreviewPipeline.DIRECT, stabilization)
+        }
+    }
+
+    private fun releaseGlEngine() {
+        glHolderCallback?.let { callback -> glView?.holder?.removeCallback(callback) }
+        glHolderCallback = null
+        glView = null
+        glOutputAttached = false
+        glOutputWidth = 0
+        glOutputHeight = 0
+        glRenderer?.shutdown()
+        glRenderer = null
+    }
+
+    /** Gyro-EIS only runs inside the OpenGL pipeline; OIS is pure Camera2 metadata. */
+    private fun updateGyroState() {
+        val eis = stabilization == StabilizationMode.SMOOTH &&
+            useGlPipeline &&
+            gyroStabilizer.isAvailable
+        gyroStabilizer.setEnabled(eis)
+        glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis)
+    }
+
+    // ---------------------------------------------------------------- fast shutter hint
+
+    /** AE observation used to bias the shutter towards 1/(2·fps) while Smooth+ is active. */
+    private fun evaluateFastShutter(result: TotalCaptureResult) {
+        if (!fastShutterEnabled()) return
+        val caps = capabilities ?: return
+        val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+        val now = SystemClock.elapsedRealtime()
+        val target = caps.fastShutterTarget(currentFps())
+        if (target <= 0L) return
+
+        if (!fastShutter.locked) {
+            if (now - fastShutter.lastCheckMs < FAST_SHUTTER_INTERVAL_MS) return
+            fastShutter.lastCheckMs = now
+            if (exposure < (target * 3L) / 2L) return
+            val boostedIso = (iso.toDouble() * exposure / target).roundToInt()
+            if (boostedIso > caps.isoRange.last / 2) return
+            fastShutter.lock(caps.clampIso(boostedIso), target)
+            refreshRepeatingRequest()
+        } else if (now - fastShutter.lastCheckMs > FAST_SHUTTER_HOLD_MS) {
+            fastShutter.reset()
+            fastShutter.lastCheckMs = now
+            refreshRepeatingRequest()
+        }
+    }
+
+    private fun fastShutterEnabled(): Boolean {
+        if (stabilization != StabilizationMode.SMOOTH) return false
+        if (manual.isPro) return false
+        if (highSpeedSession || capturingPhoto) return false
+        val caps = capabilities ?: return false
+        if (!caps.supportsManualSensor) return false
+        return session != null
+    }
+
+    private fun currentFps(): Int = capabilities?.resolveVideo(preset)?.fps ?: 30
+
+    private val fastShutterCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            evaluateFastShutter(result)
+        }
     }
 
     // ---------------------------------------------------------------- capture helpers
@@ -577,6 +886,7 @@ class Camera2Controller(
 
     private fun stopRecordingInternal() {
         cameraHandler.removeCallbacks(amplitudePoll)
+        glRenderer?.setEncoderEnabled(false)
         val recorder = mediaRecorder
         val pending = pendingVideo
         val duration = if (recording) SystemClock.elapsedRealtime() - recordingStartMs else 0L
@@ -599,6 +909,7 @@ class Camera2Controller(
         }
         mediaRecorder = null
         pendingVideo = null
+        releaseGlEncoder()
         var uri: Uri? = null
         if (pending != null) {
             uri = if (stoppedCleanly && duration >= MIN_RECORDING_MS) {
@@ -617,6 +928,7 @@ class Camera2Controller(
 
     private fun failRecording(message: String) {
         cameraHandler.removeCallbacks(amplitudePoll)
+        glRenderer?.setEncoderEnabled(false)
         mediaRecorder?.let { recorder ->
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
@@ -625,9 +937,16 @@ class Camera2Controller(
         pendingVideo?.let { MediaStoreSaver.discardVideo(context, it) }
         pendingVideo = null
         recording = false
+        releaseGlEncoder()
         audioRouter?.resumeMeter()
         notifyMain { listener.onError(message) }
         createPreviewSession()
+    }
+
+    private fun releaseGlEncoder() {
+        if (!encoderUsesGl) return
+        encoderUsesGl = false
+        glRenderer?.releaseEncoder()
     }
 
     // ---------------------------------------------------------------- request builders
@@ -640,6 +959,7 @@ class Camera2Controller(
             if (config.highSpeed) config.fpsRange else caps.fpsRangeFor(config.fps)
         )
         applyManualControls(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        applyStabilization(builder, caps, config.highSpeed)
         applyProcessing(builder, caps)
     }
 
@@ -656,13 +976,54 @@ class Camera2Controller(
         } else {
             applyManualControls(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
+        applyStabilization(builder, caps, config.highSpeed)
         applyProcessing(builder, caps)
     }
 
     /**
+     * Layer 1 of [StabilizationMode.SMOOTH]: hardware stabilisation.
+     *
+     * OIS is preferred when the lens reports it. `CONTROL_VIDEO_STABILIZATION_MODE_ON` is only
+     * requested when OIS is not active — Camera2 rejects both at once on most devices — so the
+     * software gyro-EIS crop in `CameraGlRenderer` stays the second layer. High-speed constrained
+     * sessions reject these keys entirely.
+     */
+    private fun applyStabilization(
+        builder: CaptureRequest.Builder,
+        caps: CameraCapabilities,
+        highSpeed: Boolean
+    ) {
+        if (highSpeed) return
+        val smooth = stabilization == StabilizationMode.SMOOTH
+        val oisOn = stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization
+        if (caps.hasOpticalStabilizationKey) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (oisOn) {
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                } else {
+                    CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                }
+            )
+        }
+        if (caps.hasVideoStabilizationKey) {
+            val videoStabOn = smooth && caps.supportsVideoStabilization && !oisOn
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (videoStabOn) {
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                } else {
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                }
+            )
+        }
+    }
+
+    /**
      * AUTO keeps Camera2 3A running (with EV / AE-lock / AWB-lock on top); PRO turns AE off and
-     * drives SENSOR_SENSITIVITY + SENSOR_EXPOSURE_TIME from the sliders. Every value is clamped
-     * through [CameraCapabilities] so the request can never be rejected.
+     * drives SENSOR_SENSITIVITY + SENSOR_EXPOSURE_TIME from the sliders. The fast-shutter hint uses
+     * the same manual keys for a moment, with an ISO that preserves the AE exposure, so Smooth+
+     * recordings do not blur. Every value is clamped through [CameraCapabilities].
      */
     private fun applyManualControls(
         builder: CaptureRequest.Builder,
@@ -670,10 +1031,18 @@ class Camera2Controller(
         afMode: Int
     ) {
         val pro = manual.isPro && caps.supportsManualSensor
+        val fastShutterLock = !pro && fastShutter.locked && caps.supportsManualSensor
         if (pro) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, caps.clampIso(manual.iso))
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, caps.clampShutter(manual.shutterNanos))
+        } else if (fastShutterLock) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, caps.clampIso(fastShutter.iso))
+            builder.set(
+                CaptureRequest.SENSOR_EXPOSURE_TIME,
+                caps.clampShutter(fastShutter.shutterNanos)
+            )
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             builder.set(
@@ -705,13 +1074,13 @@ class Camera2Controller(
         }
     }
 
-    /** Rebuilds the running repeating request after a PRO slider change. */
+    /** Rebuilds the running repeating request after a PRO slider, stabilisation or AE change. */
     private fun refreshRepeatingRequest() {
         val device = cameraDevice ?: return
-        val preview = previewSurface ?: return
         val caps = capabilities ?: return
         val current = session ?: return
         if (capturingPhoto || highSpeedSession) return
+        val preview = previewTargetSurface() ?: return
         try {
             val template = if (recording) {
                 CameraDevice.TEMPLATE_RECORD
@@ -720,14 +1089,16 @@ class Camera2Controller(
             }
             val builder = device.createCaptureRequest(template).apply {
                 addTarget(preview)
-                if (recording) {
+                if (recording && !encoderUsesGl) {
                     mediaRecorder?.surface?.let { addTarget(it) }
+                }
+                if (recording) {
                     applyRecordSettings(this, caps.resolveVideo(preset))
                 } else {
                     applyPreviewSettings(this, caps)
                 }
             }
-            current.setRepeatingRequest(builder.build(), null, cameraHandler)
+            current.setRepeatingRequest(builder.build(), fastShutterCallback, cameraHandler)
         } catch (t: Throwable) {
             Log.w(TAG, "Unable to refresh repeating request", t)
         }
@@ -792,10 +1163,35 @@ class Camera2Controller(
         mainHandler.post(block)
     }
 
+    /** Shutter/ISO pair the fast-shutter hint holds while AE is temporarily switched off. */
+    private class FastShutterState {
+        var locked = false
+            private set
+        var iso = 0
+            private set
+        var shutterNanos = 0L
+            private set
+        var lastCheckMs = 0L
+
+        fun lock(iso: Int, shutterNanos: Long) {
+            this.iso = iso
+            this.shutterNanos = shutterNanos
+            locked = true
+        }
+
+        fun reset() {
+            locked = false
+            iso = 0
+            shutterNanos = 0L
+        }
+    }
+
     private companion object {
         const val TAG = "CamonProCamera"
         const val MIN_RECORDING_MS = 300L
         const val MIN_DB = -60f
         const val AMPLITUDE_INTERVAL_MS = 100L
+        const val FAST_SHUTTER_INTERVAL_MS = 1200L
+        const val FAST_SHUTTER_HOLD_MS = 4000L
     }
 }

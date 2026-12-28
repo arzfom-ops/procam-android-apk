@@ -37,11 +37,14 @@ app/src/main/java/com/camonpro/studio/
 │   ├── CameraCapabilities.kt     # Negosiasi resolusi/FPS + rentang ISO/Shutter/EV/Focus
 │   ├── CameraPresets.kt          # Definisi preset 4K/2K/1080p/720p & RAW/JPEG
 │   ├── ManualControls.kt         # ManualSettings (AUTO/PRO) + ManualProfile hasil clamping
-│   └── CameraViewModel.kt        # State UI (preset, mode, PRO, audio, timer, notifikasi)
-├── gl/                           # Fase 3 (belum diimplementasikan)
-│   ├── CameraGLRenderer.kt       # Pipeline OpenGL ES (zero-copy SurfaceTexture)
-│   ├── ColorShaders.kt           # GLSL Shaders (iPhone Natural, Rich, Warm, Flat Log)
-│   └── GyroStabilizer.kt         # Pembaca SensorManager (Gyroscope) + matriks crop EIS 10-12%
+│   ├── GyroStabilizer.kt         # TYPE_GYROSCOPE + low-pass → offset rotasi/pan untuk EIS
+│   ├── Stabilization.kt          # StabilizationMode (OFF/OIS/SMOOTH) + PreviewPipeline
+│   └── CameraViewModel.kt        # State UI (preset, mode, PRO, audio, color, stabilisasi)
+├── gl/                           # Fase 3 — color engine + gyro-EIS
+│   ├── CameraGlRenderer.kt       # Render thread, OES SurfaceTexture, dual output preview+encoder
+│   ├── ColorShaders.kt           # GLSL ES 2.0 (tone curve, skin protect, log flatten)
+│   ├── ColorProfile.kt           # ColorGrade + NATURAL / IPHONE_RICH / WARM / FLAT_LOG
+│   └── EglCore.kt                # EGL ES2 context (recordable) + window/pbuffer surface
 ├── audio/
 │   ├── AudioInputManager.kt      # Auto-detect & lock AudioDeviceInfo (USB Type-C TNW A30)
 │   └── AudioLevelMeter.kt        # Kalkulasi RMS/dBFS real-time untuk UI meter
@@ -93,6 +96,51 @@ otomatis karena constrained session menolak key manual.
 
 **Mirroring kamera depan.** Preview `TextureView` diberi `scaleX = -cover` saat kamera depan aktif;
 buffer JPEG/MP4 tidak disentuh sehingga file tersimpan tidak terbalik.
+
+## 3c. Fase 3 — OpenGL Color Engine & Hybrid Stabilization
+
+**Dua pipeline preview.** `Camera2Controller` mendukung dua jalur dan memilihnya lewat
+`PreviewPipeline`:
+
+1. `GL` (default): `SurfaceView` + `CameraGlRenderer`. Camera2 menulis ke `SurfaceTexture` OES
+   milik renderer, shader mewarnai frame, lalu GPU menggambar ke **dua** EGLSurface: window
+   preview dan input `MediaRecorder` (`EGL_RECORDABLE_ANDROID`). Tidak ada bitmap/`ByteArray` per
+   frame sehingga hemat RAM (~2 GB tersedia di TECNO CM7).
+2. `DIRECT`: `TextureView`, Camera2 menulis langsung; dipakai sebagai fallback saat EGL, shader,
+   atau encoder surface gagal. `onGlFallback()` memindahkan state UI ke `DIRECT` sehingga Compose
+   membuat ulang view dan sesi kamera dibuka lagi tanpa crash.
+
+**Color science.** Satu program GLSL (`ColorShaders`) dipakai untuk semua profil; perubahan profil
+hanya mengganti uniform (`uContrast`, `uSaturation`, `uLift`, `uGain`, `uWhiteBalance`,
+`uSkinProtect`, `uHighlightSoftness`, `uShadowDepth`) sehingga tidak ada recompile. `NATURAL`
+menekan kesan digital dengan *soft shoulder* di atas 0.72 luma, `IPHONE_RICH` menaikkan kontras
+namun melindungi hue kulit, `WARM` memberi trim white balance keemasan, `FLAT_LOG` menurunkan
+kontras/saturasi dan mengangkat black level.
+
+**Hybrid stabilization.**
+
+* Lapis 1 — hardware: `LENS_OPTICAL_STABILIZATION_MODE_ON` saat lensa mendukung; bila tidak,
+  `CONTROL_VIDEO_STABILIZATION_MODE_ON`. Keduanya tidak diminta bersamaan karena Camera2 menolak
+  kombinasi itu pada mayoritas perangkat. High-speed constrained session tidak menerima key ini.
+* Lapis 2 — `GyroStabilizer` di thread `CamonPro-Gyro` (10 ms sampling): laju angular dipecah
+  low-pass (gerakan disengaja) dan residual (guncangan mikro), residual diintegrasikan secara
+  *leaky* supaya selalu kembali ke tengah, lalu dihaluskan sekali lagi. Hasilnya
+  `[rotationDeg, panX, panY]` yang dipakai `CameraGlRenderer` di dalam crop digital 12%
+  (`EIS_CROP_ZOOM = 1.12f`), berlaku untuk kamera belakang **dan** depan, preview maupun encoder.
+* Fast shutter hint: saat `SMOOTH+` + `AUTO`, `Camera2Controller` membaca
+  `SENSOR_EXPOSURE_TIME`/`SENSOR_SENSITIVITY` dari `TotalCaptureResult`. Jika shutter lebih lambat
+  dari `1/(2·fps)` dan ISO masih punya headroom, exposure dikunci sementara pada shutter cepat
+  dengan ISO setara (kecerahan dipertahankan), lalu dilepas lagi tiap ~4 detik agar AE bisa
+  menyesuaikan.
+
+**UI.** `CameraScreen` menampilkan chip profil warna (`NATURAL`/`RICH`/`WARM`/`LOG`) dan toggle
+`OFF`/`OIS`/`SMOOTH+` di atas bar kontrol, plus badge `GL · <profil> · OIS+EIS 12%` yang berubah
+jadi `GL OFF · surface langsung` saat fallback. Grid 3x3, horizon level, audio meter, dan panel PRO
+tidak berubah; horizon overlay memakai registrasi rotation-vector sendiri sehingga tidak bentrok
+dengan `GyroStabilizer`.
+
+**Catatan batasan.** Foto JPEG/RAW masih memakai jalur Camera2 langsung (belum melewati shader);
+grading foto GPU dan RAW+JPEG menyusul sesuai PRD.
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 
