@@ -4,7 +4,7 @@ Aplikasi kamera native **Kotlin + Jetpack Compose (Material 3) + Camera2 API** u
 TECNO CM7 (Camon 40 Pro 5G, Android 16 / SDK 36). Dokumen acuan proyek:
 [PRD.md](PRD.md), [DOCUMENTATION.md](DOCUMENTATION.md), [SECURITY.md](SECURITY.md).
 
-## Status: Fase 2 — Audio Eksternal & Pro Controls
+## Status: Fase 3 — OpenGL Color Engine & Hybrid Gyro-EIS
 
 Fondasi Fase 1 (tetap berjalan):
 
@@ -32,8 +32,20 @@ Tambahan Fase 2:
 - **Overlay**: Grid 3x3, Horizon Level (rotation vector, hijau saat rata ±1°), badge `[MIC: USB]`
 - **Auto-mirroring kamera depan**: preview dicerminkan, hasil simpan tetap un-mirrored
 
-Di luar cakupan Fase 2 (lihat PRD Fase 3): OpenGL GLSL shader / LUT color science dan
-Gyro-EIS digital crop.
+Tambahan Fase 3:
+
+- **OpenGL ES color engine** (`gl/`): Camera2 → `SurfaceTexture` OES → satu program GLSL →
+  preview `SurfaceView` **dan** input `MediaRecorder` (dual output, zero-copy, tanpa bitmap per
+  frame). Profil warna: `NATURAL`, `RICH` (iPhone-style), `WARM`, `LOG` (flat untuk grading).
+- **Hybrid stabilisation**: `OFF` / `OIS` / `SMOOTH+`. `SMOOTH+` = `LENS_OPTICAL_STABILIZATION_MODE_ON`
+  (belum tersedia di kamera depan) + `GyroStabilizer` (`TYPE_GYROSCOPE`, low-pass) yang menggeser
+  dan memutar frame di dalam crop digital **12%** pada matriks GL, plus *fast shutter hint*
+  (`1/(2·fps)`) saat mode AUTO.
+- **Fallback aman**: bila EGL/shader/encoder surface gagal (RAM GPU penuh), aplikasi otomatis
+  kembali ke preview `TextureView` langsung dan memberi notifikasi; rekaman lalu memakai
+  `MediaRecorder` surface langsung tanpa shader.
+- Foto JPEG/RAW tetap memakai jalur Camera2 langsung (tanpa grading GPU) — lihat PRD untuk fase
+  berikutnya.
 
 ## Build lokal
 
@@ -61,14 +73,21 @@ app/src/main/java/com/camonpro/studio/
 │   ├── CameraCapabilities.kt       # Negosiasi resolusi/FPS + rentang ISO/Shutter/EV/Focus
 │   ├── CameraPresets.kt            # Definisi preset video (resolusi, fps, bitrate, codec)
 │   ├── ManualControls.kt           # ManualSettings (AUTO/PRO), ManualProfile, clamping
-│   └── CameraViewModel.kt          # State UI (preset, mode, PRO, audio, timer, notifikasi)
+│   ├── GyroStabilizer.kt           # TYPE_GYROSCOPE + low-pass → offset rotasi/pan untuk EIS
+│   ├── Stabilization.kt            # StabilizationMode (OFF/OIS/SMOOTH) + PreviewPipeline
+│   └── CameraViewModel.kt          # State UI (preset, mode, PRO, audio, color, stabilisasi)
+├── gl/
+│   ├── ColorProfile.kt             # ColorGrade + preset NATURAL/RICH/WARM/FLAT_LOG
+│   ├── ColorShaders.kt             # GLSL ES 2.0 vertex + fragment (tone curve, skin protect)
+│   ├── EglCore.kt                  # EGL ES2 context/window/pbuffer (recordable) + release
+│   └── CameraGlRenderer.kt         # Render thread, OES SurfaceTexture, dual output, EIS matrix
 ├── audio/
 │   ├── AudioInputManager.kt        # Deteksi USB/wired mic, pilihan sumber, AudioDeviceCallback
 │   └── AudioLevelMeter.kt          # AudioRecord RMS/dBFS real-time (fast attack, slow release)
 ├── storage/
 │   └── MediaStoreSaver.kt          # Simpan JPEG/MP4 ke MediaStore (API 26–36)
 └── ui/
-    ├── CameraScreen.kt             # Preview, PRO panel, chip preset, shutter, audio row
+    ├── CameraScreen.kt             # Preview GL/Texture, PRO panel, chip preset/color/stab, shutter
     ├── CameraOverlays.kt           # Grid 3x3, horizon level, audio meter, badge mic
     ├── PermissionGate.kt           # Alur izin runtime yang bersih
     └── theme/Theme.kt              # Tema Material 3 gelap

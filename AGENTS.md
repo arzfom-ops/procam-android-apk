@@ -5,8 +5,8 @@ CamonPro Studio: native Android camera app (Kotlin, Jetpack Compose Material 3, 
 Target device TECNO CM7 (Android 16 / SDK 36), cameras `0` (back) and `1` (front), both FULL level.
 Product requirements live in `PRD.md`, architecture in `DOCUMENTATION.md`, privacy rules in
 `SECURITY.md`. Phase 1 = camera foundation + APK CI (done); Phase 2 = external USB audio routing,
-audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + Gyro-EIS —
-do not add Phase 3 pieces early.
+audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + hybrid
+OIS/gyro-EIS (done). Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -51,3 +51,40 @@ artifact `procam-debug-apk`.
   is not mirrored, so saved files stay readable (do not mirror the ImageReader buffer).
 - `SensorManager`, `AudioRecord` and `AudioDeviceCallback` are released in
   `DisposableEffect` (overlays), `CameraViewModel.onCleared()` (audio) and `Camera2Controller.shutdown()`.
+- Phase 3 preview has two pipelines (`PreviewPipeline.GL` / `DIRECT`). `Camera2Controller` never
+  uses the TextureView `Surface` in GL mode: the camera target comes from
+  `previewTargetSurface()`, which returns `CameraGlRenderer.requestInputSurface(videoSize)`. Keep
+  that helper as the only place that decides the preview target.
+- `CameraGlRenderer` owns a `CamonPro-GL` thread and its own EGL context; every public method is
+  either `@Volatile`-safe (`setColorProfile`, `setMirrorPreview`, `setStabilizer`,
+  `setEncoderEnabled`) or posts to that thread. `requestInputSurface`, `prepareEncoder`,
+  `releaseEncoder` and `shutdown` block on a bounded latch — call them from the camera thread, never
+  from the GL thread, and never from Compose without expecting a few ms.
+- The EGL context is created with `EGL_RECORDABLE_ANDROID` so the *same* context can present to the
+  SurfaceView window surface and to the MediaRecorder input surface. `EglCore` retries without the
+  flag (and without the pbuffer bit); when even that fails the app falls back to `DIRECT`.
+- Camera2 → OES surface: create the `SurfaceTexture` on the GL thread with the context current and
+  call `setDefaultBufferSize(videoWidth, videoHeight)`; the camera negotiates its preview buffers
+  from that size. Never create it on the camera thread.
+- Never release the OES `SurfaceTexture` while a capture session is still configured — close the
+  session first (`createPreviewSession()` does `closeSession()` before requesting the surface).
+- Recording in GL mode does **not** add `recorder.surface` to the capture session; the renderer
+  draws each frame twice (preview + encoder). If `prepareEncoder()` fails (or the preset is
+  high-speed) the session falls back to `[preview, recorder.surface]`, i.e. an ungraded recording —
+  the UI is told via a notice.
+- `LENS_OPTICAL_STABILIZATION_MODE_ON` and `CONTROL_VIDEO_STABILIZATION_MODE_ON` must not be
+  requested together: `applyStabilization()` enables OIS when the lens has it and only falls back to
+  video stabilisation when it does not. High-speed constrained sessions skip both keys.
+- Gyro-EIS (layer 2 of `SMOOTH+`) only exists in the GL pipeline (`GyroStabilizer` → 12% crop +
+  rotate/pan inside `composeMatrix()`). In `DIRECT` mode `SMOOTH` degrades to hardware only, and the
+  UI says so.
+- `GyroStabilizer` registers `TYPE_GYROSCOPE` on its own `CamonPro-Gyro` thread; the horizon overlay
+  keeps its own `TYPE_ROTATION_VECTOR` registration, so both run at once without conflict.
+- Fast shutter hint (`Camera2Controller.evaluateFastShutter`) briefly switches AE off with
+  ISO-scaled exposure to hit `1/(2·fps)` and releases the lock every ~4 s. Anything that changes the
+  exposure mode must call `fastShutter.reset()`.
+- Front-camera mirroring now happens in the GL matrix (preview EGL surface only); the encoder
+  surface is never mirrored so saved videos stay readable. The TextureView fallback still uses
+  `scaleX = -cover`.
+- Photos (JPEG) are still captured straight from the ImageReader without the shader — GPU-graded
+  stills are a follow-up, do not assume `colorProfile` affects `takePhoto()`.

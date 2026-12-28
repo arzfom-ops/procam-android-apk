@@ -1,5 +1,6 @@
 package com.camonpro.studio.ui
 
+import android.view.SurfaceView
 import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,7 +62,10 @@ import com.camonpro.studio.camera.CaptureMode
 import com.camonpro.studio.camera.ManualProfile
 import com.camonpro.studio.camera.ManualSettings
 import com.camonpro.studio.camera.PresetOption
+import com.camonpro.studio.camera.PreviewPipeline
+import com.camonpro.studio.camera.StabilizationMode
 import com.camonpro.studio.camera.formatDuration
+import com.camonpro.studio.gl.ColorProfile
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.pow
@@ -122,6 +127,12 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
                 )
                 Spacer(Modifier.height(10.dp))
             }
+            ColorEnginePanel(
+                state = state,
+                viewModel = viewModel,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
+            Spacer(Modifier.height(8.dp))
             BottomControls(state = state, viewModel = viewModel)
         }
 
@@ -144,6 +155,39 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
  */
 @Composable
 private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
+    when (state.pipeline) {
+        PreviewPipeline.GL -> key(PreviewPipeline.GL) {
+            GlPreviewLayer(viewModel = viewModel)
+        }
+
+        PreviewPipeline.DIRECT -> key(PreviewPipeline.DIRECT) {
+            TexturePreviewLayer(state = state, viewModel = viewModel)
+        }
+    }
+}
+
+/**
+ * Full-screen SurfaceView fed by [com.camonpro.studio.gl.CameraGlRenderer]. Cover-fit, front
+ * mirroring and the gyro-EIS crop all happen inside the shader matrix, so the view itself is never
+ * transformed.
+ */
+@Composable
+private fun GlPreviewLayer(viewModel: CameraViewModel) {
+    AndroidView(
+        factory = { context ->
+            SurfaceView(context).also { view -> viewModel.attachGlPreview(view) }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
+}
+
+/**
+ * TextureView sized to the camera buffer aspect ratio, then uniformly scaled up to cover the
+ * screen. The front camera is mirrored horizontally for a natural selfie preview; the JPEG/MP4
+ * written by Camera2 comes straight from the sensor, so saved files stay un-mirrored.
+ */
+@Composable
+private fun TexturePreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -385,6 +429,89 @@ private fun statusLine(state: CameraUiState): String {
             val base = if (photo != null) "JPEG ${photo.width}×${photo.height}" else "JPEG"
             if (state.supportsRaw) "$base · RAW tersedia" else base
         }
+    }
+}
+
+// ---------------------------------------------------------------- colour engine / stabilisation
+
+/**
+ * Colour profile chips plus the OFF / OIS / SMOOTH+ stabilisation toggle. Both work in photo and
+ * video mode: the shader grades the preview in both, and the encoder inherits the same look while
+ * recording.
+ */
+@Composable
+private fun ColorEnginePanel(
+    state: CameraUiState,
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ColorProfile.entries.forEach { profile ->
+                FilterChip(
+                    selected = profile == state.colorProfile,
+                    enabled = state.ready,
+                    onClick = { viewModel.selectColorProfile(profile) },
+                    label = {
+                        Text(
+                            text = profile.chipLabel,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = Scrim,
+                        labelColor = Color.White,
+                        selectedContainerColor = Accent,
+                        selectedLabelColor = Color.Black
+                    )
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "STAB",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.55f)
+            )
+            StabilizationMode.entries.forEach { mode ->
+                ToggleChip(
+                    label = mode.chipLabel,
+                    selected = state.stabilization == mode,
+                    enabled = state.ready,
+                    onClick = { viewModel.selectStabilization(mode) }
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = engineBadge(state),
+                style = MaterialTheme.typography.labelSmall,
+                color = Accent
+            )
+        }
+    }
+}
+
+private fun engineBadge(state: CameraUiState): String {
+    if (state.pipeline == PreviewPipeline.DIRECT) return "GL OFF · surface langsung"
+    val hardware = when {
+        state.oisAvailable -> "OIS"
+        state.videoStabilizationAvailable -> "VSTAB"
+        else -> "NO-HW"
+    }
+    return if (state.stabilization == StabilizationMode.SMOOTH) {
+        "GL · ${state.colorProfile.chipLabel} · $hardware+EIS 12%"
+    } else {
+        "GL · ${state.colorProfile.chipLabel} · $hardware"
     }
 }
 

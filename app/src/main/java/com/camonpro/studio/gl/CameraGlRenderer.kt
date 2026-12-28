@@ -1,0 +1,637 @@
+package com.camonpro.studio.gl
+
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import com.camonpro.studio.camera.GyroStabilizer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Zero-copy Camera2 → GPU → {preview, encoder} pipeline.
+ *
+ * Camera2 writes into an external OES [SurfaceTexture]; every frame is colour graded by the
+ * [ColorShaders] program and drawn twice from the same texture:
+ *
+ * 1. the preview window surface (`SurfaceView`), cover-fitted, optionally mirrored for the front
+ *    camera and cropped/rotated by the gyro-EIS matrix;
+ * 2. the `MediaRecorder` input surface while recording, never mirrored, so the saved file keeps the
+ *    same look as the screen.
+ *
+ * Nothing is allocated per frame: matrices, uniform reads and the vertex buffer are pre-allocated
+ * fields, and the frame loop only reuses them. This matters on the TECNO CM7 where only ~2 GB of
+ * RAM are available.
+ *
+ * All GL objects live on a private `CamonPro-GL` thread and are destroyed in [shutdown].
+ */
+@Suppress("DEPRECATION")
+class CameraGlRenderer(private val listener: Listener) {
+
+    interface Listener {
+        /** Fired once (posted to the main thread) when the GPU pipeline cannot be used. */
+        fun onGlFailure(message: String)
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val renderThread = HandlerThread("CamonPro-GL")
+    private val egl = EglCore()
+
+    @Volatile
+    private var renderHandler: Handler? = null
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var released = false
+
+    @Volatile
+    private var failureReported = false
+
+    @Volatile
+    private var colorProfile: ColorProfile = ColorProfile.NATURAL
+
+    @Volatile
+    private var mirrorPreview = false
+
+    @Volatile
+    private var eisEnabled = false
+
+    @Volatile
+    private var encoderActive = false
+
+    @Volatile
+    private var stabilizer: GyroStabilizer? = null
+
+    // ------------------------------------------------------------ GL thread only
+
+    private var program = 0
+    private var textureId = 0
+    private var quadBuffer: FloatBuffer? = null
+
+    private var aPosition = -1
+    private var aTexCoord = -1
+    private var uMvp = -1
+    private var uTexMatrix = -1
+    private var uTexture = -1
+    private var uContrast = -1
+    private var uSaturation = -1
+    private var uLift = -1
+    private var uGain = -1
+    private var uWhiteBalance = -1
+    private var uSkinProtect = -1
+    private var uHighlightSoftness = -1
+    private var uShadowDepth = -1
+
+    private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var surfaceTexture: SurfaceTexture? = null
+    private var inputSurface: Surface? = null
+    private var inputWidth = 0
+    private var inputHeight = 0
+
+    private var outputSurface: Surface? = null
+    private var outputEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var outputWidth = 0
+    private var outputHeight = 0
+
+    /** Snapshot of the input surface so reconfiguration callers never block on the GL thread. */
+    @Volatile
+    private var publishedSurface: Surface? = null
+
+    @Volatile
+    private var publishedWidth = 0
+
+    @Volatile
+    private var publishedHeight = 0
+
+    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderWidth = 0
+    private var encoderHeight = 0
+
+    private val texMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+    private val offsetBuffer = FloatArray(3)
+
+    private val frameAvailableListener = SurfaceTexture.OnFrameAvailableListener {
+        try {
+            drawFrame()
+        } catch (t: Throwable) {
+            Log.e(TAG, "drawFrame failed", t)
+        }
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    /** Starts the render thread; EGL failures are reported through [Listener.onGlFailure]. */
+    fun start() {
+        if (started) return
+        started = true
+        renderThread.start()
+        val handler = Handler(renderThread.looper)
+        renderHandler = handler
+        handler.post {
+            if (!initGl()) {
+                notifyFailure("Mesin OpenGL tidak tersedia — memakai preview langsung")
+            }
+        }
+    }
+
+    fun shutdown() {
+        if (!started) {
+            released = true
+            return
+        }
+        if (released) return
+        released = true
+        val handler = renderHandler
+        if (handler != null) {
+            val latch = CountDownLatch(1)
+            val posted = handler.post {
+                releaseGl()
+                latch.countDown()
+            }
+            if (posted) {
+                runCatching { latch.await(SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            }
+        }
+        renderThread.quitSafely()
+        renderHandler = null
+    }
+
+    // ------------------------------------------------------------ runtime knobs
+
+    fun setColorProfile(profile: ColorProfile) {
+        colorProfile = profile
+    }
+
+    fun setMirrorPreview(mirror: Boolean) {
+        mirrorPreview = mirror
+    }
+
+    /** Enables the memcpy-free gyro-EIS crop; [stabilizer] may be null to disable. */
+    fun setStabilizer(stabilizer: GyroStabilizer?, enabled: Boolean) {
+        this.stabilizer = stabilizer
+        eisEnabled = enabled && stabilizer != null
+    }
+
+    // ------------------------------------------------------------ surfaces
+
+    /**
+     * Returns the surface Camera2 must render into, sized to the negotiated video size.
+     * Blocking (a few milliseconds) — always called from the camera thread, never from GL.
+     */
+    fun requestInputSurface(width: Int, height: Int): Surface? {
+        if (released) return null
+        val cached = publishedSurface
+        if (cached != null && publishedWidth == width && publishedHeight == height) return cached
+        val handler = renderHandler ?: return null
+        val latch = CountDownLatch(1)
+        val holder = arrayOfNulls<Surface>(1)
+        val posted = handler.post {
+            holder[0] = ensureInputSurface(width, height)
+            latch.countDown()
+        }
+        if (!posted) return null
+        val done = runCatching { latch.await(SURFACE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            .getOrDefault(false)
+        return if (done) holder[0] else null
+    }
+
+    fun attachOutput(surface: Surface, width: Int, height: Int) {
+        val handler = renderHandler ?: return
+        handler.post { attachOutputLocked(surface, width, height) }
+    }
+
+    fun updateOutputSize(width: Int, height: Int) {
+        val handler = renderHandler ?: return
+        handler.post {
+            outputWidth = width
+            outputHeight = height
+        }
+    }
+
+    fun detachOutput() {
+        val handler = renderHandler ?: return
+        handler.post { releaseOutputLocked() }
+    }
+
+    /** Creates the EGL surface used for `MediaRecorder`; false means "use the direct fallback". */
+    fun prepareEncoder(surface: Surface, width: Int, height: Int): Boolean {
+        if (released) return false
+        val handler = renderHandler ?: return false
+        val latch = CountDownLatch(1)
+        val result = booleanArrayOf(false)
+        val posted = handler.post {
+            result[0] = createEncoderSurfaceLocked(surface, width, height)
+            latch.countDown()
+        }
+        if (!posted) return false
+        val done = runCatching { latch.await(ENCODER_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            .getOrDefault(false)
+        val ok = done && result[0]
+        if (!ok) releaseEncoder()
+        return ok
+    }
+
+    fun setEncoderEnabled(enabled: Boolean) {
+        encoderActive = enabled && encoderEglSurface != EGL14.EGL_NO_SURFACE
+    }
+
+    /** Destroys the encoder EGL surface; waits briefly so `MediaRecorder` is not left dangling. */
+    fun releaseEncoder() {
+        encoderActive = false
+        val handler = renderHandler ?: return
+        val latch = CountDownLatch(1)
+        val posted = handler.post {
+            releaseEncoderLocked()
+            latch.countDown()
+        }
+        if (posted) {
+            runCatching { latch.await(ENCODER_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    // ------------------------------------------------------------ GL init / release
+
+    private fun initGl(): Boolean {
+        if (released) return false
+        if (!egl.initialize()) {
+            notifyFailure("EGL tidak dapat diinisialisasi")
+            return false
+        }
+        pbufferSurface = egl.createPbufferSurface(1, 1)
+        if (pbufferSurface == EGL14.EGL_NO_SURFACE) {
+            notifyFailure("Surface OpenGL offscreen gagal dibuat")
+            return false
+        }
+        egl.makeCurrent(pbufferSurface)
+        program = buildProgram()
+        if (program == 0) {
+            notifyFailure("Shader warna gagal dikompilasi")
+            return false
+        }
+        textureId = createExternalTexture()
+        if (textureId == 0) {
+            notifyFailure("Tekstur kamera OpenGL gagal dibuat")
+            return false
+        }
+        setupQuad()
+        cacheUniforms()
+        return true
+    }
+
+    private fun releaseGl() {
+        releaseEncoderLocked()
+        releaseOutputLocked()
+        releaseInputSurfaceLocked()
+        if (program != 0) {
+            GLES20.glDeleteProgram(program)
+            program = 0
+        }
+        if (textureId != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+            textureId = 0
+        }
+        quadBuffer = null
+        if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+            egl.releaseSurface(pbufferSurface)
+            pbufferSurface = EGL14.EGL_NO_SURFACE
+        }
+        egl.release()
+    }
+
+    private fun buildProgram(): Int {
+        val vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, ColorShaders.VERTEX)
+        if (vertexShader == 0) return 0
+        val fragmentShader = compileShader(GLES20.GL_FRAGMENT_SHADER, ColorShaders.FRAGMENT)
+        if (fragmentShader == 0) {
+            GLES20.glDeleteShader(vertexShader)
+            return 0
+        }
+        val newProgram = GLES20.glCreateProgram()
+        GLES20.glAttachShader(newProgram, vertexShader)
+        GLES20.glAttachShader(newProgram, fragmentShader)
+        GLES20.glLinkProgram(newProgram)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(newProgram, GLES20.GL_LINK_STATUS, status, 0)
+        GLES20.glDeleteShader(vertexShader)
+        GLES20.glDeleteShader(fragmentShader)
+        if (status[0] != GLES20.GL_TRUE) {
+            Log.e(TAG, "program link failed: ${GLES20.glGetProgramInfoLog(newProgram)}")
+            GLES20.glDeleteProgram(newProgram)
+            return 0
+        }
+        return newProgram
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        if (shader == 0) return 0
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] != GLES20.GL_TRUE) {
+            Log.e(TAG, "shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}")
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    private fun createExternalTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        if (id == 0) return 0
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, id)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        return id
+    }
+
+    private fun setupQuad() {
+        val quad = floatArrayOf(
+            -1f, -1f, 0f, 1f,
+            1f, -1f, 1f, 1f,
+            -1f, 1f, 0f, 0f,
+            1f, 1f, 1f, 0f
+        )
+        quadBuffer = ByteBuffer.allocateDirect(quad.size * BYTES_PER_FLOAT)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(quad)
+                position(0)
+            }
+        aPosition = GLES20.glGetAttribLocation(program, "aPosition")
+        aTexCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
+    }
+
+    private fun cacheUniforms() {
+        GLES20.glUseProgram(program)
+        uMvp = GLES20.glGetUniformLocation(program, "uMvp")
+        uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix")
+        uTexture = GLES20.glGetUniformLocation(program, "uTexture")
+        uContrast = GLES20.glGetUniformLocation(program, "uContrast")
+        uSaturation = GLES20.glGetUniformLocation(program, "uSaturation")
+        uLift = GLES20.glGetUniformLocation(program, "uLift")
+        uGain = GLES20.glGetUniformLocation(program, "uGain")
+        uWhiteBalance = GLES20.glGetUniformLocation(program, "uWhiteBalance")
+        uSkinProtect = GLES20.glGetUniformLocation(program, "uSkinProtect")
+        uHighlightSoftness = GLES20.glGetUniformLocation(program, "uHighlightSoftness")
+        uShadowDepth = GLES20.glGetUniformLocation(program, "uShadowDepth")
+        GLES20.glUniform1i(uTexture, 0)
+    }
+
+    // ------------------------------------------------------------ surface ownership
+
+    private fun ensureInputSurface(width: Int, height: Int): Surface? {
+        if (released || !egl.isReady) return null
+        val existing = surfaceTexture
+        if (existing != null && inputWidth == width && inputHeight == height) return inputSurface
+        releaseInputSurfaceLocked()
+        egl.makeCurrent(pbufferSurface)
+        return try {
+            val surfaceTexture = SurfaceTexture(textureId)
+            surfaceTexture.setDefaultBufferSize(width, height)
+            surfaceTexture.setOnFrameAvailableListener(frameAvailableListener, renderHandler)
+            val surface = Surface(surfaceTexture)
+            this.surfaceTexture = surfaceTexture
+            inputSurface = surface
+            inputWidth = width
+            inputHeight = height
+            publishedSurface = surface
+            publishedWidth = width
+            publishedHeight = height
+            surface
+        } catch (t: Throwable) {
+            Log.e(TAG, "SurfaceTexture creation failed", t)
+            null
+        }
+    }
+
+    private fun releaseInputSurfaceLocked() {
+        publishedSurface = null
+        publishedWidth = 0
+        publishedHeight = 0
+        inputSurface?.release()
+        inputSurface = null
+        surfaceTexture?.setOnFrameAvailableListener(null)
+        surfaceTexture?.release()
+        surfaceTexture = null
+        inputWidth = 0
+        inputHeight = 0
+    }
+
+    private fun attachOutputLocked(surface: Surface, width: Int, height: Int) {
+        if (released) return
+        if (outputEglSurface != EGL14.EGL_NO_SURFACE && outputSurface === surface) {
+            outputWidth = width
+            outputHeight = height
+            return
+        }
+        releaseOutputLocked()
+        if (!egl.makeCurrent(pbufferSurface)) return
+        val eglSurface = egl.createWindowSurface(surface)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            notifyFailure("Preview OpenGL gagal dibuat")
+            return
+        }
+        outputSurface = surface
+        outputEglSurface = eglSurface
+        outputWidth = width
+        outputHeight = height
+    }
+
+    private fun releaseOutputLocked() {
+        if (outputEglSurface != EGL14.EGL_NO_SURFACE) {
+            egl.makeNothingCurrent()
+            egl.releaseSurface(outputEglSurface)
+        }
+        outputEglSurface = EGL14.EGL_NO_SURFACE
+        outputSurface = null
+        outputWidth = 0
+        outputHeight = 0
+        if (pbufferSurface != EGL14.EGL_NO_SURFACE) egl.makeCurrent(pbufferSurface)
+    }
+
+    private fun createEncoderSurfaceLocked(surface: Surface, width: Int, height: Int): Boolean {
+        releaseEncoderLocked()
+        if (released || !egl.isReady) return false
+        egl.makeCurrent(pbufferSurface)
+        val eglSurface = egl.createWindowSurface(surface)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            Log.e(TAG, "MediaRecorder surface rejected by EGL")
+            return false
+        }
+        encoderEglSurface = eglSurface
+        encoderWidth = width
+        encoderHeight = height
+        return true
+    }
+
+    private fun releaseEncoderLocked() {
+        encoderActive = false
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            egl.makeNothingCurrent()
+            egl.releaseSurface(encoderEglSurface)
+        }
+        encoderEglSurface = EGL14.EGL_NO_SURFACE
+        encoderWidth = 0
+        encoderHeight = 0
+        if (pbufferSurface != EGL14.EGL_NO_SURFACE) egl.makeCurrent(pbufferSurface)
+    }
+
+    // ------------------------------------------------------------ frame loop
+
+    private fun drawFrame() {
+        if (released) return
+        val surfaceTexture = surfaceTexture ?: return
+        val hasPreview = outputEglSurface != EGL14.EGL_NO_SURFACE
+        val target = if (hasPreview) outputEglSurface else pbufferSurface
+        if (target == EGL14.EGL_NO_SURFACE) return
+        if (!egl.makeCurrent(target)) return
+        try {
+            surfaceTexture.updateTexImage()
+            surfaceTexture.getTransformMatrix(texMatrix)
+        } catch (t: Throwable) {
+            Log.w(TAG, "updateTexImage failed", t)
+            return
+        }
+
+        val grade = colorProfile.grade
+        val timestamp = surfaceTexture.timestamp
+
+        if (hasPreview && outputWidth > 0 && outputHeight > 0) {
+            GLES20.glViewport(0, 0, outputWidth, outputHeight)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            composePreviewMatrix(mvpMatrix)
+            drawQuad(mvpMatrix, grade)
+            egl.swapBuffers(outputEglSurface, timestamp)
+        }
+
+        if (encoderActive && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            if (egl.makeCurrent(encoderEglSurface)) {
+                GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                composeMatrix(mvpMatrix, 1f, 1f)
+                drawQuad(mvpMatrix, grade)
+                egl.swapBuffers(encoderEglSurface, timestamp)
+            }
+            egl.makeCurrent(target)
+        }
+    }
+
+    /** Cover-fit the camera aspect into the SurfaceView viewport, mirroring X for the front lens. */
+    private fun composePreviewMatrix(out: FloatArray) {
+        val videoAspect = if (inputHeight > 0) inputWidth.toFloat() / inputHeight else 16f / 9f
+        val viewAspect = if (outputHeight > 0) outputWidth.toFloat() / outputHeight else videoAspect
+        val baseX: Float
+        val baseY: Float
+        if (viewAspect > videoAspect) {
+            baseX = videoAspect / viewAspect
+            baseY = 1f
+        } else {
+            baseX = 1f
+            baseY = viewAspect / videoAspect
+        }
+        composeMatrix(out, if (mirrorPreview) -baseX else baseX, baseY)
+    }
+
+    /** M = rotation * translation * (crop zoom * cover/mirror scale); pan is clamped upstream. */
+    private fun composeMatrix(out: FloatArray, baseX: Float, baseY: Float) {
+        Matrix.setIdentityM(out, 0)
+        if (eisEnabled) {
+            val stabilizer = stabilizer
+            if (stabilizer != null && stabilizer.readOffset(offsetBuffer)) {
+                Matrix.rotateM(out, 0, -offsetBuffer[0], 0f, 0f, 1f)
+                Matrix.translateM(out, 0, -offsetBuffer[1], -offsetBuffer[2], 0f)
+            }
+        }
+        val zoom = if (eisEnabled) EIS_CROP_ZOOM else 1f
+        Matrix.scaleM(out, 0, zoom * baseX, zoom * baseY, 1f)
+    }
+
+    private fun drawQuad(mvp: FloatArray, grade: ColorGrade) {
+        val buffer = quadBuffer ?: return
+        GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+
+        GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+        GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
+        GLES20.glUniform1f(uContrast, grade.contrast)
+        GLES20.glUniform1f(uSaturation, grade.saturation)
+        GLES20.glUniform1f(uLift, grade.lift)
+        GLES20.glUniform1f(uGain, grade.gain)
+        GLES20.glUniform3f(
+            uWhiteBalance,
+            1f + 0.08f * grade.warmth,
+            1f + 0.01f * grade.warmth,
+            1f - 0.07f * grade.warmth
+        )
+        GLES20.glUniform1f(uSkinProtect, grade.skinProtect)
+        GLES20.glUniform1f(uHighlightSoftness, grade.highlightSoftness)
+        GLES20.glUniform1f(uShadowDepth, grade.shadowDepth)
+
+        buffer.position(0)
+        GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, buffer)
+        GLES20.glEnableVertexAttribArray(aPosition)
+        buffer.position(2)
+        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, buffer)
+        GLES20.glEnableVertexAttribArray(aTexCoord)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun notifyFailure(message: String) {
+        if (failureReported) return
+        failureReported = true
+        mainHandler.post { listener.onGlFailure(message) }
+    }
+
+    private companion object {
+        const val TAG = "CamonProGl"
+
+        /** 12% digital crop — the slack the gyro-EIS needs to shift/rotate inside. */
+        const val EIS_CROP_ZOOM = 1.12f
+
+        const val BYTES_PER_FLOAT = 4
+        const val STRIDE_BYTES = 4 * BYTES_PER_FLOAT
+
+        const val SURFACE_TIMEOUT_MS = 1500L
+        const val ENCODER_TIMEOUT_MS = 1500L
+        const val SHUTDOWN_TIMEOUT_MS = 800L
+    }
+}

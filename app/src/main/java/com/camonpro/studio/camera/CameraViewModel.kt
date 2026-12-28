@@ -5,12 +5,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Size
+import android.view.SurfaceView
 import android.view.TextureView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.camonpro.studio.audio.AudioInputManager
 import com.camonpro.studio.audio.AudioInputState
 import com.camonpro.studio.audio.AudioSourceOption
+import com.camonpro.studio.gl.ColorProfile
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +46,11 @@ data class CameraUiState(
     val profile: ManualProfile = ManualProfile(),
     val gridEnabled: Boolean = true,
     val horizonEnabled: Boolean = true,
+    val colorProfile: ColorProfile = ColorProfile.NATURAL,
+    val stabilization: StabilizationMode = StabilizationMode.OIS,
+    val pipeline: PreviewPipeline = PreviewPipeline.GL,
+    val oisAvailable: Boolean = false,
+    val videoStabilizationAvailable: Boolean = false,
     val notice: String? = null
 ) {
     val isFront: Boolean
@@ -89,9 +96,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     presets = options,
                     selectedPresetId = selected,
                     profile = profile,
-                    manual = clamped
+                    manual = clamped,
+                    oisAvailable = capabilities.supportsOpticalStabilization,
+                    videoStabilizationAvailable = capabilities.supportsVideoStabilization
                 )
             }
+        }
+
+        override fun onEngineState(pipeline: PreviewPipeline, stabilization: StabilizationMode) {
+            _state.update { it.copy(pipeline = pipeline, stabilization = stabilization) }
+        }
+
+        override fun onGlFallback(message: String) {
+            _state.update { it.copy(pipeline = PreviewPipeline.DIRECT) }
+            showNotice(message)
         }
 
         override fun onPreviewLayout(previewSize: Size, displayAspect: Float) {
@@ -150,6 +168,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         Camera2Controller(application.applicationContext, listener, audioInput)
 
     fun attachPreview(view: TextureView) = controller.attachPreview(view)
+
+    fun attachGlPreview(view: SurfaceView) = controller.attachGlPreview(view)
+
+    /** Colour engine selection (preview + recorded frames share the same shader). */
+    fun selectColorProfile(profile: ColorProfile) {
+        controller.setColorProfile(profile)
+        _state.update { it.copy(colorProfile = profile) }
+    }
+
+    fun selectStabilization(mode: StabilizationMode) {
+        controller.setStabilization(mode)
+        _state.update { it.copy(stabilization = mode) }
+    }
 
     fun onStart() {
         controller.open()
