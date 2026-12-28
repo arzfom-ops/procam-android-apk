@@ -10,6 +10,7 @@ import android.util.Range
 import android.util.Size
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Snapshot of everything the app is allowed to ask from one camera, read straight from
@@ -44,6 +45,32 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val supportsEdgeModeOff: Boolean =
         characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             ?.contains(CameraMetadata.EDGE_MODE_OFF) == true
+
+    val supportsManualSensor: Boolean =
+        characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
+
+    val aeLockAvailable: Boolean =
+        characteristics.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+
+    val awbLockAvailable: Boolean =
+        characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+
+    private val aeCompensationRange: Range<Int>? =
+        characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+
+    private val aeCompensationStep: Float =
+        characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            ?.toFloat()?.takeIf { it > 0f } ?: 0.1f
+
+    private val sensitivityRange: Range<Int>? =
+        characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+
+    private val exposureTimeRange: Range<Long>? =
+        characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+
+    val minimumFocusDistance: Float =
+        characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
 
     private val map: StreamConfigurationMap? =
         characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -158,6 +185,43 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
             emptyList()
         }
     }
+
+    /**
+     * Ranges the PRO panel may expose for this camera. Falls back to conservative defaults when
+     * the device does not advertise a key.
+     */
+    fun manualProfile(): ManualProfile {
+        val evMin = (aeCompensationRange?.lower ?: -20) * aeCompensationStep
+        val evMax = (aeCompensationRange?.upper ?: 20) * aeCompensationStep
+        return ManualProfile(
+            evMin = minOf(evMin, 0f),
+            evMax = maxOf(evMax, 0f),
+            evStep = aeCompensationStep,
+            isoRange = sensitivityRange?.let { it.lower..it.upper } ?: (100..3200),
+            shutterRange = exposureTimeRange?.let { it.lower..it.upper }
+                ?: (8_000_000L..100_000_000L),
+            minFocusDistance = minimumFocusDistance,
+            manualSensor = supportsManualSensor,
+            aeLockAvailable = aeLockAvailable,
+            awbLockAvailable = awbLockAvailable
+        )
+    }
+
+    fun clampManual(settings: ManualSettings): ManualSettings = settings.clampTo(manualProfile())
+
+    /** EV compensation is expressed in steps of CONTROL_AE_COMPENSATION_STEP. */
+    fun evIndexFor(ev: Float): Int {
+        val range = aeCompensationRange ?: return 0
+        return (ev / aeCompensationStep).roundToInt().coerceIn(range.lower, range.upper)
+    }
+
+    fun clampIso(iso: Int): Int = sensitivityRange?.let { iso.coerceIn(it.lower, it.upper) } ?: iso
+
+    fun clampShutter(nanos: Long): Long =
+        exposureTimeRange?.let { nanos.coerceIn(it.lower, it.upper) } ?: nanos
+
+    fun clampFocus(distance: Float): Float =
+        distance.coerceIn(0f, minimumFocusDistance)
 
     private fun bestSize(candidates: List<Size>, targetWidth: Int, targetHeight: Int): Size {
         if (candidates.isEmpty()) return Size(targetWidth, targetHeight)

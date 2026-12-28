@@ -24,19 +24,27 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -44,14 +52,24 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.camonpro.studio.audio.AudioInputState
+import com.camonpro.studio.audio.AudioSourceOption
 import com.camonpro.studio.camera.CameraUiState
 import com.camonpro.studio.camera.CameraViewModel
 import com.camonpro.studio.camera.CaptureMode
+import com.camonpro.studio.camera.ManualProfile
+import com.camonpro.studio.camera.ManualSettings
 import com.camonpro.studio.camera.PresetOption
 import com.camonpro.studio.camera.formatDuration
+import java.util.Locale
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private val RecordingRed = Color(0xFFFF3B30)
 private val Scrim = Color.Black.copy(alpha = 0.55f)
+private val PanelBackground = Color(0xF2141417)
+private val Accent = Color(0xFFF5C518)
 
 @Composable
 fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
@@ -79,14 +97,31 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
             .background(Color.Black)
     ) {
         PreviewLayer(state = state, viewModel = viewModel)
+        GridOverlay(enabled = state.gridEnabled)
+        HorizonLevelOverlay(enabled = state.horizonEnabled)
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.systemBars)
         ) {
-            TopBar(state = state, onSwitchCamera = viewModel::switchCamera)
+            TopBar(state = state, viewModel = viewModel)
+            AudioStatusRow(
+                viewModel = viewModel,
+                gridEnabled = state.gridEnabled,
+                horizonEnabled = state.horizonEnabled,
+                micSelectEnabled = !state.isRecording,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
             Spacer(Modifier.weight(1f))
+            if (state.proMode) {
+                ProPanel(
+                    state = state,
+                    viewModel = viewModel,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                Spacer(Modifier.height(10.dp))
+            }
             BottomControls(state = state, viewModel = viewModel)
         }
 
@@ -104,8 +139,8 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
 
 /**
  * TextureView sized to the camera buffer aspect ratio, then uniformly scaled up to cover the
- * screen. Uniform scaling keeps the image undistorted (no stretching) while still filling the
- * display.
+ * screen. The front camera is mirrored horizontally for a natural selfie preview; the JPEG/MP4
+ * written by Camera2 comes straight from the sensor, so saved files stay un-mirrored.
  */
 @Composable
 private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
@@ -132,6 +167,7 @@ private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
             containerWidth / fitWidth.coerceAtLeast(1f),
             containerHeight / fitHeight.coerceAtLeast(1f)
         )
+        val mirror = if (state.isFront) -1f else 1f
 
         AndroidView(
             factory = { context ->
@@ -141,7 +177,7 @@ private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
                 .align(Alignment.Center)
                 .size(width = fitWidth.dp, height = fitHeight.dp)
                 .graphicsLayer {
-                    scaleX = cover
+                    scaleX = cover * mirror
                     scaleY = cover
                 }
         )
@@ -149,11 +185,11 @@ private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
 }
 
 @Composable
-private fun TopBar(state: CameraUiState, onSwitchCamera: () -> Unit) {
+private fun TopBar(state: CameraUiState, viewModel: CameraViewModel) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -174,22 +210,112 @@ private fun TopBar(state: CameraUiState, onSwitchCamera: () -> Unit) {
                 color = Color.White.copy(alpha = 0.7f)
             )
         }
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .background(Scrim)
-                .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(50))
-                .clickable(enabled = state.ready && !state.isRecording, onClick = onSwitchCamera)
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "⇄  GANTI",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White
+            PillButton(
+                label = "PRO",
+                selected = state.proMode,
+                enabled = state.ready,
+                selectedColor = Accent,
+                onClick = { viewModel.setProMode(!state.proMode) }
+            )
+            PillButton(
+                label = "⇄  GANTI",
+                selected = false,
+                enabled = state.ready && !state.isRecording,
+                onClick = viewModel::switchCamera
             )
         }
     }
 }
+
+/** Mic badge + source picker + live level meter + overlay toggles. */
+@Composable
+private fun AudioStatusRow(
+    viewModel: CameraViewModel,
+    gridEnabled: Boolean,
+    horizonEnabled: Boolean,
+    micSelectEnabled: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val audio by viewModel.audioState.collectAsStateWithLifecycle()
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Scrim)
+                    .clickable(enabled = micSelectEnabled) { menuOpen = true }
+                    .padding(start = 4.dp, end = 8.dp, top = 3.dp, bottom = 3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MicBadge(label = audio.activeLabel, usingExternal = audio.usingExternal)
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "▾",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.8f)
+                )
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                AudioSourceOption.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(audioOptionLabel(option, audio)) },
+                        onClick = {
+                            viewModel.setAudioOption(option)
+                            menuOpen = false
+                        },
+                        trailingIcon = {
+                            if (audio.option == option) {
+                                Text("✓", color = Color.Black)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        AudioLevelBar(level = audio.level, modifier = Modifier.weight(1f))
+
+        Text(
+            text = "${audio.db.roundToInt()} dB",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (audio.db > -3f) RecordingRed else Color.White.copy(alpha = 0.7f)
+        )
+
+        PillButton(
+            label = "GRID",
+            selected = gridEnabled,
+            onClick = viewModel::toggleGrid
+        )
+        PillButton(
+            label = "LEVEL",
+            selected = horizonEnabled,
+            onClick = viewModel::toggleHorizon
+        )
+    }
+}
+
+private fun audioOptionLabel(option: AudioSourceOption, audio: AudioInputState): String =
+    when (option) {
+        AudioSourceOption.AUTO ->
+            if (audio.externalAvailable) {
+                "AUTO (USB: ${audio.externalDeviceName ?: "terdeteksi"})"
+            } else {
+                "AUTO (internal)"
+            }
+
+        AudioSourceOption.USB_EXT -> "USB EXT"
+        AudioSourceOption.INTERNAL -> "INTERNAL"
+    }
 
 @Composable
 private fun BottomControls(state: CameraUiState, viewModel: CameraViewModel) {
@@ -259,6 +385,281 @@ private fun statusLine(state: CameraUiState): String {
             val base = if (photo != null) "JPEG ${photo.width}×${photo.height}" else "JPEG"
             if (state.supportsRaw) "$base · RAW tersedia" else base
         }
+    }
+}
+
+// ---------------------------------------------------------------- PRO panel
+
+@Composable
+private fun ProPanel(
+    state: CameraUiState,
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier
+) {
+    val manual = state.manual
+    val profile = state.profile
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(PanelBackground)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ValueChip("EV", formatEv(manual.ev))
+            ValueChip("ISO", manual.iso.toString())
+            ValueChip("S", formatShutter(manual.shutterNanos))
+            ValueChip("F", if (manual.manualFocus) formatFocus(manual.focusDistance) else "AF")
+        }
+        Spacer(Modifier.height(6.dp))
+
+        if (profile.manualSensor) {
+            ManualSlider(
+                label = "EV",
+                valueText = formatEv(manual.ev),
+                fraction = evFraction(manual, profile),
+                onChange = { viewModel.setExposureCompensation(evFromFraction(it, profile)) }
+            )
+            ManualSlider(
+                label = "ISO",
+                valueText = manual.iso.toString(),
+                fraction = logFraction(
+                    manual.iso.toFloat(),
+                    profile.isoRange.first.toFloat(),
+                    profile.isoRange.last.toFloat()
+                ),
+                onChange = {
+                    viewModel.setIso(
+                        logValue(
+                            it,
+                            profile.isoRange.first.toFloat(),
+                            profile.isoRange.last.toFloat()
+                        ).roundToInt()
+                    )
+                }
+            )
+            ManualSlider(
+                label = "SHUTTER",
+                valueText = formatShutter(manual.shutterNanos),
+                fraction = logFraction(
+                    manual.shutterNanos.toFloat(),
+                    profile.shutterRange.first.toFloat(),
+                    profile.shutterRange.last.toFloat()
+                ),
+                onChange = {
+                    viewModel.setShutterNanos(
+                        logValue(
+                            it,
+                            profile.shutterRange.first.toFloat(),
+                            profile.shutterRange.last.toFloat()
+                        ).toLong()
+                    )
+                }
+            )
+            if (manual.manualFocus) {
+                ManualSlider(
+                    label = "FOCUS",
+                    valueText = formatFocus(manual.focusDistance),
+                    fraction = focusFraction(manual, profile),
+                    onChange = {
+                        viewModel.setFocusDistance(it.coerceIn(0f, 1f) * profile.minFocusDistance)
+                    }
+                )
+            }
+        } else {
+            Text(
+                text = "Sensor ini tidak mendukung ISO/shutter manual (butuh MANUAL_SENSOR).",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.6f)
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ToggleChip(
+                label = "AE/AF LOCK",
+                selected = manual.aeLock,
+                enabled = !manual.isPro && profile.aeLockAvailable,
+                onClick = viewModel::toggleAeLock
+            )
+            ToggleChip(
+                label = "AWB LOCK",
+                selected = manual.awbLock,
+                enabled = profile.awbLockAvailable,
+                onClick = viewModel::toggleAwbLock
+            )
+            ToggleChip(
+                label = "MF",
+                selected = manual.manualFocus,
+                enabled = profile.supportsFocus,
+                onClick = viewModel::toggleManualFocus
+            )
+        }
+    }
+}
+
+@Composable
+private fun ValueChip(label: String, value: String) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.White.copy(alpha = 0.08f))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.5f)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun ManualSlider(
+    label: String,
+    valueText: String,
+    fraction: Float,
+    onChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.width(58.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.55f)
+        )
+        Slider(
+            value = fraction.coerceIn(0f, 1f),
+            onValueChange = onChange,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.22f)
+            )
+        )
+        Text(
+            text = valueText,
+            modifier = Modifier.width(62.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            textAlign = TextAlign.End
+        )
+    }
+}
+
+@Composable
+private fun ToggleChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val background = when {
+        selected -> Accent
+        enabled -> Color.White.copy(alpha = 0.1f)
+        else -> Color.White.copy(alpha = 0.04f)
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(background)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = when {
+                !enabled -> Color.White.copy(alpha = 0.3f)
+                selected -> Color.Black
+                else -> Color.White.copy(alpha = 0.85f)
+            },
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+        )
+    }
+}
+
+private fun evFraction(manual: ManualSettings, profile: ManualProfile): Float {
+    val span = profile.evMax - profile.evMin
+    return if (span <= 0f) 0f else ((manual.ev - profile.evMin) / span).coerceIn(0f, 1f)
+}
+
+private fun evFromFraction(fraction: Float, profile: ManualProfile): Float {
+    val raw = profile.evMin + fraction.coerceIn(0f, 1f) * (profile.evMax - profile.evMin)
+    val step = profile.evStep.takeIf { it > 0f } ?: 0.1f
+    return (raw / step).roundToInt() * step
+}
+
+private fun focusFraction(manual: ManualSettings, profile: ManualProfile): Float =
+    if (profile.minFocusDistance <= 0f) {
+        0f
+    } else {
+        (manual.focusDistance / profile.minFocusDistance).coerceIn(0f, 1f)
+    }
+
+private fun logFraction(value: Float, min: Float, max: Float): Float {
+    if (max <= min || value <= 0f) return 0f
+    return (ln(value.coerceIn(min, max) / min) / ln(max / min)).coerceIn(0f, 1f)
+}
+
+private fun logValue(fraction: Float, min: Float, max: Float): Float =
+    if (max <= min) min else min * (max / min).pow(fraction.coerceIn(0f, 1f))
+
+private fun formatEv(ev: Float): String =
+    if (ev == 0f) "0.0" else String.format(Locale.US, "%+.1f", ev)
+
+private fun formatShutter(nanos: Long): String {
+    if (nanos <= 0L) return "-"
+    return if (nanos >= 1_000_000_000L) {
+        String.format(Locale.US, "%.1fs", nanos / 1_000_000_000.0)
+    } else {
+        val denominator = (1_000_000_000.0 / nanos).roundToInt().coerceAtLeast(1)
+        "1/$denominator"
+    }
+}
+
+private fun formatFocus(diopters: Float): String =
+    if (diopters <= 0.001f) "∞" else String.format(Locale.US, "%.2fm", 1f / diopters)
+
+// ---------------------------------------------------------------- shared widgets
+
+@Composable
+private fun PillButton(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    selectedColor: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) selectedColor else Scrim)
+            .border(
+                width = 1.dp,
+                color = if (selected) Color.Transparent else Color.White.copy(alpha = 0.3f),
+                shape = RoundedCornerShape(50)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) Color.Black else Color.White,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+        )
     }
 }
 

@@ -24,6 +24,8 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
+import com.camonpro.studio.audio.AudioRouting
+import kotlin.math.log10
 import com.camonpro.studio.storage.MediaStoreSaver
 
 /**
@@ -34,7 +36,8 @@ import com.camonpro.studio.storage.MediaStoreSaver
 @Suppress("DEPRECATION")
 class Camera2Controller(
     private val context: Context,
-    private val listener: Listener
+    private val listener: Listener,
+    private val audioRouter: AudioRouting? = null
 ) {
 
     interface Listener {
@@ -44,6 +47,9 @@ class Camera2Controller(
         fun onPhotoSaved(uri: Uri)
         fun onRecordingStarted()
         fun onRecordingStopped(uri: Uri?, durationMs: Long)
+
+        /** Live level from MediaRecorder.maxAmplitude while recording (level 0..1, dBFS). */
+        fun onAudioLevel(level: Float, db: Float) = Unit
         fun onNotice(message: String)
         fun onError(message: String)
     }
@@ -65,6 +71,7 @@ class Camera2Controller(
 
     private var preset: VideoPreset = CameraPresets.DEFAULT_PRESET
     private var mode: CaptureMode = CaptureMode.PHOTO
+    private var manual: ManualSettings = ManualSettings()
 
     private var photoReader: ImageReader? = null
     private var capturingPhoto = false
@@ -73,8 +80,26 @@ class Camera2Controller(
     private var pendingVideo: MediaStoreSaver.PendingVideo? = null
     private var recordingStartMs = 0L
     private var recording = false
+    private var highSpeedSession = false
 
     private var released = false
+
+    /** Polls MediaRecorder.maxAmplitude so the audio meter keeps moving during a recording. */
+    private val amplitudePoll = object : Runnable {
+        override fun run() {
+            val recorder = mediaRecorder ?: return
+            if (!recording) return
+            val amplitude = runCatching { recorder.maxAmplitude }.getOrDefault(0)
+            val db = if (amplitude <= 1) {
+                MIN_DB
+            } else {
+                (20.0 * log10(amplitude / 32767.0)).toFloat().coerceAtLeast(MIN_DB)
+            }
+            val level = ((db - MIN_DB) / -MIN_DB).coerceIn(0f, 1f)
+            notifyMain { listener.onAudioLevel(level, db) }
+            cameraHandler.postDelayed(this, AMPLITUDE_INTERVAL_MS)
+        }
+    }
 
     // ---------------------------------------------------------------- public API
 
@@ -164,6 +189,15 @@ class Camera2Controller(
         cameraHandler.post { mode = newMode }
     }
 
+    /** Applies PRO/AUTO exposure settings and refreshes the running preview request. */
+    fun setManual(settings: ManualSettings) {
+        cameraHandler.post {
+            if (manual == settings) return@post
+            manual = settings
+            refreshRepeatingRequest()
+        }
+    }
+
     fun switchCamera() {
         cameraHandler.post {
             if (recording || capturingPhoto) {
@@ -202,15 +236,14 @@ class Camera2Controller(
                                 session.setRepeatingRequest(
                                     device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                         addTarget(preview)
-                                        applyCommonSettings(this, caps)
+                                        applyPreviewSettings(this, caps)
                                     }.build(),
                                     null,
                                     cameraHandler
                                 )
                                 val still = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                                     addTarget(reader.surface)
-                                    applyCommonSettings(this, caps)
-                                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                    applyPreviewSettings(this, caps)
                                     set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
                                 }.build()
                                 session.capture(still, null, cameraHandler)
@@ -248,6 +281,8 @@ class Camera2Controller(
                 }
             }
             try {
+                // MediaRecorder needs exclusive mic access: drop AudioRecord before prepare().
+                audioRouter?.suspendMeter()
                 val pending = MediaStoreSaver.createPendingVideo(context)
                 pendingVideo = pending
                 val recorder = prepareRecorder(config, pending)
@@ -259,24 +294,26 @@ class Camera2Controller(
                         surfaces,
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
-                                val highSpeedSession = session as? CameraConstrainedHighSpeedCaptureSession
-                                if (highSpeedSession == null) {
+                                val constrained = session as? CameraConstrainedHighSpeedCaptureSession
+                                if (constrained == null) {
                                     failRecording("High-speed session tidak tersedia")
                                     return
                                 }
-                                this@Camera2Controller.session = highSpeedSession
+                                this@Camera2Controller.session = constrained
+                                highSpeedSession = true
                                 try {
                                     recorder.start()
                                     recordingStartMs = SystemClock.elapsedRealtime()
                                     recording = true
                                     notifyMain { listener.onRecordingStarted() }
+                                    cameraHandler.post(amplitudePoll)
                                     val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                         addTarget(preview)
                                         addTarget(recorder.surface)
                                         applyRecordSettings(this, config)
                                     }.build()
-                                    highSpeedSession.setRepeatingBurst(
-                                        highSpeedSession.createHighSpeedRequestList(request),
+                                    constrained.setRepeatingBurst(
+                                        constrained.createHighSpeedRequestList(request),
                                         null,
                                         cameraHandler
                                     )
@@ -303,6 +340,7 @@ class Camera2Controller(
                                     recordingStartMs = SystemClock.elapsedRealtime()
                                     recording = true
                                     notifyMain { listener.onRecordingStarted() }
+                                    cameraHandler.post(amplitudePoll)
                                     val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                         addTarget(preview)
                                         addTarget(recorder.surface)
@@ -393,7 +431,7 @@ class Camera2Controller(
                             session.setRepeatingRequest(
                                 device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                                     addTarget(preview)
-                                    applyCommonSettings(this, caps)
+                                    applyPreviewSettings(this, caps)
                                 }.build(),
                                 null,
                                 cameraHandler
@@ -428,6 +466,7 @@ class Camera2Controller(
             Log.w(TAG, "session.close failed", t)
         }
         session = null
+        highSpeedSession = false
     }
 
     // ---------------------------------------------------------------- capture helpers
@@ -508,6 +547,13 @@ class Camera2Controller(
         }
         return recorder.apply {
             setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            // Lock audio to the selected external mic (TNW A30) instead of the built-in one.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                audioRouter?.preferredInputDevice()?.let { device ->
+                    runCatching { setPreferredDevice(device) }
+                        .onFailure { Log.w(TAG, "setPreferredDevice failed", it) }
+                }
+            }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             if (fileDescriptor != null) {
@@ -530,6 +576,7 @@ class Camera2Controller(
     }
 
     private fun stopRecordingInternal() {
+        cameraHandler.removeCallbacks(amplitudePoll)
         val recorder = mediaRecorder
         val pending = pendingVideo
         val duration = if (recording) SystemClock.elapsedRealtime() - recordingStartMs else 0L
@@ -564,10 +611,12 @@ class Camera2Controller(
             }
         }
         notifyMain { listener.onRecordingStopped(uri, duration) }
+        audioRouter?.resumeMeter()
         createPreviewSession()
     }
 
     private fun failRecording(message: String) {
+        cameraHandler.removeCallbacks(amplitudePoll)
         mediaRecorder?.let { recorder ->
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
@@ -576,20 +625,78 @@ class Camera2Controller(
         pendingVideo?.let { MediaStoreSaver.discardVideo(context, it) }
         pendingVideo = null
         recording = false
+        audioRouter?.resumeMeter()
         notifyMain { listener.onError(message) }
         createPreviewSession()
     }
 
     // ---------------------------------------------------------------- request builders
 
-    private fun applyCommonSettings(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
+    private fun applyPreviewSettings(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
         val config = caps.resolveVideo(preset)
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         builder.set(
             CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
             if (config.highSpeed) config.fpsRange else caps.fpsRangeFor(config.fps)
         )
+        applyManualControls(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        applyProcessing(builder, caps)
+    }
+
+    private fun applyRecordSettings(builder: CaptureRequest.Builder, config: ResolvedVideoConfig) {
+        val caps = capabilities ?: return
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, config.fpsRange)
+        // Constrained high-speed sessions only accept AUTO 3A, so manual sensor values are skipped.
+        if (config.highSpeed) {
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            )
+        } else {
+            applyManualControls(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+        applyProcessing(builder, caps)
+    }
+
+    /**
+     * AUTO keeps Camera2 3A running (with EV / AE-lock / AWB-lock on top); PRO turns AE off and
+     * drives SENSOR_SENSITIVITY + SENSOR_EXPOSURE_TIME from the sliders. Every value is clamped
+     * through [CameraCapabilities] so the request can never be rejected.
+     */
+    private fun applyManualControls(
+        builder: CaptureRequest.Builder,
+        caps: CameraCapabilities,
+        afMode: Int
+    ) {
+        val pro = manual.isPro && caps.supportsManualSensor
+        if (pro) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, caps.clampIso(manual.iso))
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, caps.clampShutter(manual.shutterNanos))
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(
+                CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                caps.evIndexFor(manual.ev)
+            )
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, manual.aeLock && caps.aeLockAvailable)
+        }
+        if (caps.awbLockAvailable) {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, manual.awbLock)
+        }
+        if (pro && manual.manualFocus && caps.minimumFocusDistance > 0f) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, caps.clampFocus(manual.focusDistance))
+        } else if (manual.aeLock && !pro) {
+            // AF_MODE_AUTO on a repeating request focuses once and then holds the result.
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        }
+    }
+
+    private fun applyProcessing(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
         if (caps.supportsNoiseReductionOff) {
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
         }
@@ -598,16 +705,31 @@ class Camera2Controller(
         }
     }
 
-    private fun applyRecordSettings(builder: CaptureRequest.Builder, config: ResolvedVideoConfig) {
+    /** Rebuilds the running repeating request after a PRO slider change. */
+    private fun refreshRepeatingRequest() {
+        val device = cameraDevice ?: return
+        val preview = previewSurface ?: return
         val caps = capabilities ?: return
-        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, config.fpsRange)
-        if (caps.supportsNoiseReductionOff) {
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
-        }
-        if (caps.supportsEdgeModeOff) {
-            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+        val current = session ?: return
+        if (capturingPhoto || highSpeedSession) return
+        try {
+            val template = if (recording) {
+                CameraDevice.TEMPLATE_RECORD
+            } else {
+                CameraDevice.TEMPLATE_PREVIEW
+            }
+            val builder = device.createCaptureRequest(template).apply {
+                addTarget(preview)
+                if (recording) {
+                    mediaRecorder?.surface?.let { addTarget(it) }
+                    applyRecordSettings(this, caps.resolveVideo(preset))
+                } else {
+                    applyPreviewSettings(this, caps)
+                }
+            }
+            current.setRepeatingRequest(builder.build(), null, cameraHandler)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to refresh repeating request", t)
         }
     }
 
@@ -673,5 +795,7 @@ class Camera2Controller(
     private companion object {
         const val TAG = "CamonProCamera"
         const val MIN_RECORDING_MS = 300L
+        const val MIN_DB = -60f
+        const val AMPLITUDE_INTERVAL_MS = 100L
     }
 }
