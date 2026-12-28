@@ -4,8 +4,9 @@
 CamonPro Studio: native Android camera app (Kotlin, Jetpack Compose Material 3, Camera2 API).
 Target device TECNO CM7 (Android 16 / SDK 36), cameras `0` (back) and `1` (front), both FULL level.
 Product requirements live in `PRD.md`, architecture in `DOCUMENTATION.md`, privacy rules in
-`SECURITY.md`. Phase 1 = camera foundation + APK CI; OpenGL color engine, Gyro-EIS and USB audio
-are later phases — do not add them early.
+`SECURITY.md`. Phase 1 = camera foundation + APK CI (done); Phase 2 = external USB audio routing,
+audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + Gyro-EIS —
+do not add Phase 3 pieces early.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -34,3 +35,19 @@ artifact `procam-debug-apk`.
   `Size` in a request.
 - All Camera2 work happens on the `CamonPro-Camera` HandlerThread; listener callbacks are
   posted to the main thread. Keep that boundary when adding features.
+- Phase 2 audio: `AudioInputManager` owns USB/wired mic detection, the `AudioRecord` live meter and
+  the `MediaRecorder.setPreferredDevice()` lock. `Camera2Controller` calls
+  `AudioRouting.suspendMeter()` before `MediaRecorder.prepare()` — never start the recorder while
+  `AudioRecord` is still alive, Android gives the mic to only one client.
+- `MediaRecorder.setPreferredDevice(AudioDeviceInfo)` exists from API 28; the meter's
+  `AudioRecord.setPreferredDevice()` works from API 23. Both only *prefer* the device — verify with
+  `[MIC: USB]` in the UI instead of assuming the route succeeded.
+- Constrained high-speed sessions reject manual sensor keys; `applyRecordSettings()` skips PRO
+  values when `ResolvedVideoConfig.highSpeed` is true, and `refreshRepeatingRequest()` never touches
+  a high-speed session.
+- PRO values are always clamped twice: `ManualSettings.clampTo(profile)` in the ViewModel and
+  `CameraCapabilities.clampIso/clampShutter/clampFocus/evIndexFor` when building the request.
+- Front camera: the preview TextureView is mirrored with `scaleX = -cover`; Camera2 JPEG/MP4 output
+  is not mirrored, so saved files stay readable (do not mirror the ImageReader buffer).
+- `SensorManager`, `AudioRecord` and `AudioDeviceCallback` are released in
+  `DisposableEffect` (overlays), `CameraViewModel.onCleared()` (audio) and `Camera2Controller.shutdown()`.

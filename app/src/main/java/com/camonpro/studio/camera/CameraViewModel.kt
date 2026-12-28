@@ -8,6 +8,9 @@ import android.util.Size
 import android.view.TextureView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.camonpro.studio.audio.AudioInputManager
+import com.camonpro.studio.audio.AudioInputState
+import com.camonpro.studio.audio.AudioSourceOption
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +40,10 @@ data class CameraUiState(
     val isRecording: Boolean = false,
     val recordingElapsedMs: Long = 0L,
     val capturingPhoto: Boolean = false,
+    val manual: ManualSettings = ManualSettings(),
+    val profile: ManualProfile = ManualProfile(),
+    val gridEnabled: Boolean = true,
+    val horizonEnabled: Boolean = true,
     val notice: String? = null
 ) {
     val isFront: Boolean
@@ -44,6 +51,9 @@ data class CameraUiState(
 
     val selectedPreset: PresetOption?
         get() = presets.firstOrNull { it.preset.id == selectedPresetId }
+
+    val proMode: Boolean
+        get() = manual.isPro
 }
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -51,14 +61,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _state = MutableStateFlow(CameraUiState())
     val state: StateFlow<CameraUiState> = _state.asStateFlow()
 
+    private val audioInput = AudioInputManager(application.applicationContext)
+    val audioState: StateFlow<AudioInputState> = audioInput.state
+
     private var timerJob: Job? = null
 
-    private val listener = object : Camera2Controller.Listener {
+    private val listener: Camera2Controller.Listener = object : Camera2Controller.Listener {
 
         override fun onCameraReady(capabilities: CameraCapabilities) {
             val options = CameraPresets.VIDEO_PRESETS.map {
                 PresetOption(it, capabilities.resolveVideo(it))
             }
+            val profile = capabilities.manualProfile()
+            val clamped = capabilities.clampManual(_state.value.manual)
+            if (clamped != _state.value.manual) controller.setManual(clamped)
             _state.update { current ->
                 val selected = current.selectedPresetId
                     .takeIf { id -> options.any { it.preset.id == id } }
@@ -71,7 +87,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     supportsRaw = capabilities.supportsRaw,
                     photoSize = capabilities.photoSize(),
                     presets = options,
-                    selectedPresetId = selected
+                    selectedPresetId = selected,
+                    profile = profile,
+                    manual = clamped
                 )
             }
         }
@@ -115,6 +133,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
+        override fun onAudioLevel(level: Float, db: Float) {
+            audioInput.reportLevel(level, db)
+        }
+
         override fun onNotice(message: String) {
             showNotice(message)
         }
@@ -124,13 +146,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private val controller = Camera2Controller(application.applicationContext, listener)
+    private val controller: Camera2Controller =
+        Camera2Controller(application.applicationContext, listener, audioInput)
 
     fun attachPreview(view: TextureView) = controller.attachPreview(view)
 
-    fun onStart() = controller.open()
+    fun onStart() {
+        controller.open()
+        if (!_state.value.isRecording) audioInput.startMeter()
+    }
 
-    fun onStop() = controller.pause()
+    fun onStop() {
+        controller.pause()
+        audioInput.stopMeter()
+    }
 
     fun switchCamera() = controller.switchCamera()
 
@@ -156,13 +185,59 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ---------------------------------------------------------------- PRO controls
+
+    fun setProMode(enabled: Boolean) {
+        applyManual {
+            it.copy(
+                exposureMode = if (enabled) ExposureMode.PRO else ExposureMode.AUTO,
+                // AE lock is meaningless while AE is off; keep the UI honest.
+                aeLock = if (enabled) false else it.aeLock
+            )
+        }
+    }
+
+    fun setExposureCompensation(ev: Float) = applyManual { it.copy(ev = ev) }
+
+    fun setIso(iso: Int) = applyManual { it.copy(iso = iso) }
+
+    fun setShutterNanos(nanos: Long) = applyManual { it.copy(shutterNanos = nanos) }
+
+    fun setFocusDistance(distance: Float) =
+        applyManual { it.copy(focusDistance = distance, manualFocus = true) }
+
+    fun toggleManualFocus() = applyManual { it.copy(manualFocus = !it.manualFocus) }
+
+    fun toggleAeLock() = applyManual { it.copy(aeLock = !it.aeLock) }
+
+    fun toggleAwbLock() = applyManual { it.copy(awbLock = !it.awbLock) }
+
+    fun toggleGrid() {
+        _state.update { it.copy(gridEnabled = !it.gridEnabled) }
+    }
+
+    fun toggleHorizon() {
+        _state.update { it.copy(horizonEnabled = !it.horizonEnabled) }
+    }
+
+    fun setAudioOption(option: AudioSourceOption) = audioInput.setOption(option)
+
     fun dismissNotice() {
         _state.update { it.copy(notice = null) }
+    }
+
+    private fun applyManual(transform: (ManualSettings) -> ManualSettings) {
+        val current = _state.value
+        val updated = transform(current.manual).clampTo(current.profile)
+        if (updated == current.manual) return
+        controller.setManual(updated)
+        _state.update { it.copy(manual = updated) }
     }
 
     override fun onCleared() {
         timerJob?.cancel()
         controller.shutdown()
+        audioInput.release()
         super.onCleared()
     }
 
