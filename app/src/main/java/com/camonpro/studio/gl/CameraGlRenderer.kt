@@ -116,7 +116,6 @@ class CameraGlRenderer(private val listener: Listener) {
     @Volatile
     private var publishedHeight = 0
 
-    private var encoderSurface: Surface? = null
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderWidth = 0
     private var encoderHeight = 0
@@ -496,7 +495,6 @@ class CameraGlRenderer(private val listener: Listener) {
             Log.e(TAG, "MediaRecorder surface rejected by EGL")
             return false
         }
-        encoderSurface = surface
         encoderEglSurface = eglSurface
         encoderWidth = width
         encoderHeight = height
@@ -510,7 +508,6 @@ class CameraGlRenderer(private val listener: Listener) {
             egl.releaseSurface(encoderEglSurface)
         }
         encoderEglSurface = EGL14.EGL_NO_SURFACE
-        encoderSurface = null
         encoderWidth = 0
         encoderHeight = 0
         if (pbufferSurface != EGL14.EGL_NO_SURFACE) egl.makeCurrent(pbufferSurface)
