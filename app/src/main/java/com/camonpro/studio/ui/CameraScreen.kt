@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,10 +45,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -56,6 +61,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.camonpro.studio.audio.AudioInputState
 import com.camonpro.studio.audio.AudioSourceOption
+import com.camonpro.studio.camera.AspectRatio
 import com.camonpro.studio.camera.CameraUiState
 import com.camonpro.studio.camera.CameraViewModel
 import com.camonpro.studio.camera.CaptureMode
@@ -96,14 +102,21 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        PreviewLayer(state = state, viewModel = viewModel)
-        GridOverlay(enabled = state.gridEnabled)
-        HorizonLevelOverlay(enabled = state.horizonEnabled)
+        val viewfinder = viewfinderModifier(
+            ratio = state.aspectRatio.portraitRatio,
+            availableWidth = maxWidth,
+            availableHeight = maxHeight
+        )
+        PreviewLayer(state = state, viewModel = viewModel, viewfinder = viewfinder)
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            GridOverlay(enabled = state.gridEnabled, modifier = viewfinder)
+            HorizonLevelOverlay(enabled = state.horizonEnabled, modifier = viewfinder)
+        }
 
         Column(
             modifier = Modifier
@@ -149,83 +162,87 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
 }
 
 /**
- * TextureView sized to the camera buffer aspect ratio, then uniformly scaled up to cover the
- * screen. The front camera is mirrored horizontally for a natural selfie preview; the JPEG/MP4
- * written by Camera2 comes straight from the sensor, so saved files stay un-mirrored.
+ * Largest centred box with [ratio] (height / width) that fits the screen: the viewfinder
+ * rectangle shared by the preview, the rule-of-thirds grid and the horizon level.
+ */
+private fun viewfinderModifier(ratio: Float, availableWidth: Dp, availableHeight: Dp): Modifier {
+    if (ratio <= 0f || availableWidth <= 0.dp || availableHeight <= 0.dp) {
+        return Modifier.fillMaxSize()
+    }
+    val availableAspect = availableWidth.value / availableHeight.value
+    return if (availableAspect > ratio) {
+        Modifier
+            .fillMaxHeight()
+            .aspectRatio(ratio)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(ratio)
+    }
+}
+
+/**
+ * Preview surface for the active pipeline, laid out in the 4:3 / 16:9 viewfinder rectangle. The
+ * front camera is mirrored horizontally for a natural selfie preview; the JPEG/MP4 written by
+ * Camera2 comes straight from the sensor, so saved files stay un-mirrored.
  */
 @Composable
-private fun PreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
-    when (state.pipeline) {
-        PreviewPipeline.GL -> key(PreviewPipeline.GL) {
-            GlPreviewLayer(viewModel = viewModel)
-        }
+private fun PreviewLayer(
+    state: CameraUiState,
+    viewModel: CameraViewModel,
+    viewfinder: Modifier
+) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        when (state.pipeline) {
+            PreviewPipeline.GL -> key(PreviewPipeline.GL) {
+                GlPreviewLayer(viewModel = viewModel, modifier = viewfinder)
+            }
 
-        PreviewPipeline.DIRECT -> key(PreviewPipeline.DIRECT) {
-            TexturePreviewLayer(state = state, viewModel = viewModel)
+            PreviewPipeline.DIRECT -> key(PreviewPipeline.DIRECT) {
+                TexturePreviewLayer(state = state, viewModel = viewModel, modifier = viewfinder)
+            }
         }
     }
 }
 
 /**
- * Full-screen SurfaceView fed by [com.camonpro.studio.gl.CameraGlRenderer]. Cover-fit, front
- * mirroring and the gyro-EIS crop all happen inside the shader matrix, so the view itself is never
- * transformed.
+ * SurfaceView fed by [com.camonpro.studio.gl.CameraGlRenderer], sized to the active 4:3 / 16:9
+ * viewfinder rectangle. Upright rotation, cover-fit, front mirroring and the gyro-EIS crop all
+ * happen inside the shader matrix, so the view itself is never transformed.
  */
 @Composable
-private fun GlPreviewLayer(viewModel: CameraViewModel) {
+private fun GlPreviewLayer(viewModel: CameraViewModel, modifier: Modifier = Modifier) {
     AndroidView(
         factory = { context ->
             SurfaceView(context).also { view -> viewModel.attachGlPreview(view) }
         },
-        modifier = Modifier.fillMaxSize()
+        modifier = modifier
     )
 }
 
-/**
- * TextureView sized to the camera buffer aspect ratio, then uniformly scaled up to cover the
- * screen. The front camera is mirrored horizontally for a natural selfie preview; the JPEG/MP4
- * written by Camera2 comes straight from the sensor, so saved files stay un-mirrored.
- */
 @Composable
-private fun TexturePreviewLayer(state: CameraUiState, viewModel: CameraViewModel) {
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        val aspect = state.previewAspect.takeIf { it > 0.01f } ?: (16f / 9f)
-        val containerWidth = maxWidth.value
-        val containerHeight = maxHeight.value
-        val containerAspect = if (containerHeight > 0f) containerWidth / containerHeight else aspect
-
-        val fitWidth: Float
-        val fitHeight: Float
-        if (containerAspect > aspect) {
-            fitHeight = containerHeight
-            fitWidth = containerHeight * aspect
-        } else {
-            fitWidth = containerWidth
-            fitHeight = containerWidth / aspect
-        }
-        val cover = maxOf(
-            containerWidth / fitWidth.coerceAtLeast(1f),
-            containerHeight / fitHeight.coerceAtLeast(1f)
-        )
-        val mirror = if (state.isFront) -1f else 1f
-
-        AndroidView(
-            factory = { context ->
-                TextureView(context).also { viewModel.attachPreview(it) }
-            },
-            modifier = Modifier
-                .align(Alignment.Center)
-                .size(width = fitWidth.dp, height = fitHeight.dp)
-                .graphicsLayer {
-                    scaleX = cover * mirror
-                    scaleY = cover
-                }
-        )
-    }
+private fun TexturePreviewLayer(
+    state: CameraUiState,
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier
+) {
+    val bufferAspect = state.previewAspect.takeIf { it > 0.01f } ?: (16f / 9f)
+    val mirror = if (state.isFront) -1f else 1f
+    AndroidView(
+        factory = { context ->
+            TextureView(context).also { viewModel.attachPreview(it) }
+        },
+        modifier = modifier
+            .clipToBounds()
+            .graphicsLayer {
+                val viewAspect = if (size.height > 0f) size.width / size.height else bufferAspect
+                // Cover: the buffer keeps its aspect and overflows the shorter axis.
+                val coverX = if (viewAspect > bufferAspect) 1f else bufferAspect / viewAspect
+                val coverY = if (viewAspect > bufferAspect) viewAspect / bufferAspect else 1f
+                scaleX = coverX * mirror
+                scaleY = coverY
+            }
+    )
 }
 
 @Composable
@@ -237,27 +254,40 @@ private fun TopBar(state: CameraUiState, viewModel: CameraViewModel) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
+        Column(modifier = Modifier.weight(1f, fill = false)) {
             Text(
                 text = if (state.isFront) "KAMERA DEPAN" else "KAMERA BELAKANG",
                 style = MaterialTheme.typography.labelLarge,
                 color = Color.White,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = if (state.ready) {
-                    "ID ${state.cameraId} · ${state.hardwareLevel}"
+                    "ID ${state.cameraId} · ${state.hardwareLevel} · ${state.aspectRatio.label}"
                 } else {
                     "Menyiapkan kamera…"
                 },
                 style = MaterialTheme.typography.labelSmall,
-                color = Color.White.copy(alpha = 0.7f)
+                color = Color.White.copy(alpha = 0.7f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // 4:3 / 16:9 quick toggle: renegotiates preview, photo and video sizes together.
+            AspectRatio.entries.forEach { ratio ->
+                PillButton(
+                    label = ratio.label,
+                    selected = state.aspectRatio == ratio,
+                    enabled = state.ready && !state.isRecording,
+                    onClick = { viewModel.setAspectRatio(ratio) }
+                )
+            }
             PillButton(
                 label = "PRO",
                 selected = state.proMode,
@@ -266,7 +296,7 @@ private fun TopBar(state: CameraUiState, viewModel: CameraViewModel) {
                 onClick = { viewModel.setProMode(!state.proMode) }
             )
             PillButton(
-                label = "⇄  GANTI",
+                label = "⇄",
                 selected = false,
                 enabled = state.ready && !state.isRecording,
                 onClick = viewModel::switchCamera

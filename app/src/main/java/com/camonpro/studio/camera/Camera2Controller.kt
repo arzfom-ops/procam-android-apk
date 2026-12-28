@@ -100,6 +100,7 @@ class Camera2Controller(
     private var capabilities: CameraCapabilities? = null
 
     private var preset: VideoPreset = CameraPresets.DEFAULT_PRESET
+    private var aspectRatio: AspectRatio = AspectRatio.RATIO_16_9
     private var mode: CaptureMode = CaptureMode.PHOTO
     private var manual: ManualSettings = ManualSettings()
     private var colorProfile: ColorProfile = ColorProfile.NATURAL
@@ -107,6 +108,8 @@ class Camera2Controller(
 
     private var photoReader: ImageReader? = null
     private var capturingPhoto = false
+    private var photoCaptureIssued = false
+    private var precaptureDeadline: Runnable? = null
 
     private var mediaRecorder: MediaRecorder? = null
     private var pendingVideo: MediaStoreSaver.PendingVideo? = null
@@ -189,6 +192,7 @@ class Camera2Controller(
         glView = view
         val renderer = ensureGlRenderer()
         renderer.setColorProfile(colorProfile)
+        applyGlOrientation(renderer)
 
         val callback = object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -275,7 +279,23 @@ class Camera2Controller(
             if (recording || capturingPhoto || preset.id == newPreset.id) return@post
             preset = newPreset
             val caps = capabilities ?: return@post
-            val config = caps.resolveVideo(preset)
+            val config = caps.resolveVideo(preset, aspectRatio)
+            publishPreviewLayout(caps, config.size)
+            notifyMain { listener.onCameraReady(caps) }
+            if (cameraDevice != null) createPreviewSession()
+        }
+    }
+
+    /**
+     * Switches the viewfinder geometry. Preview, still and video sizes are renegotiated together so
+     * the 4:3 / 16:9 toggle never leaves the recorder and the preview on different ratios.
+     */
+    fun setAspectRatio(newAspect: AspectRatio) {
+        cameraHandler.post {
+            if (recording || capturingPhoto || aspectRatio == newAspect) return@post
+            aspectRatio = newAspect
+            val caps = capabilities ?: return@post
+            val config = caps.resolveVideo(preset, aspectRatio)
             publishPreviewLayout(caps, config.size)
             notifyMain { listener.onCameraReady(caps) }
             if (cameraDevice != null) createPreviewSession()
@@ -344,15 +364,19 @@ class Camera2Controller(
         cameraHandler.post {
             if (mode != CaptureMode.PHOTO || recording || capturingPhoto) return@post
             val device = cameraDevice ?: return@post
+            val caps = capabilities ?: return@post
+            // The fast-shutter hint drives AE off with its own exposure; a still taken under that
+            // lock comes out wrong, so drop it before the capture sequence starts.
+            fastShutter.reset()
             closeSession()
             val preview = previewTargetSurface() ?: return@post
-            val caps = capabilities ?: return@post
-            val size = caps.photoSize()
+            val size = caps.photoSize(aspectRatio)
             try {
                 val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
                 reader.setOnImageAvailableListener({ handlePhoto(it) }, cameraHandler)
                 photoReader = reader
                 capturingPhoto = true
+                photoCaptureIssued = false
                 notifyMain { listener.onPhotoCaptureState(true) }
                 device.createCaptureSession(
                     listOf(preview, reader.surface),
@@ -368,12 +392,7 @@ class Camera2Controller(
                                     null,
                                     cameraHandler
                                 )
-                                val still = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                                    addTarget(reader.surface)
-                                    applyPreviewSettings(this, caps)
-                                    set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
-                                }.build()
-                                session.capture(still, null, cameraHandler)
+                                startPrecapture(device, session, preview, caps)
                             } catch (t: Throwable) {
                                 Log.e(TAG, "Still capture failed", t)
                                 failPhoto("Gagal memotret")
@@ -397,10 +416,12 @@ class Camera2Controller(
         cameraHandler.post {
             if (recording || capturingPhoto) return@post
             val device = cameraDevice ?: return@post
+            // Orientation hint and preview matrix must match the phone as it is held right now.
+            glRenderer?.let { applyGlOrientation(it) }
             closeSession()
             val preview = previewTargetSurface() ?: return@post
             val caps = capabilities ?: return@post
-            val config = caps.resolveVideo(preset)
+            val config = caps.resolveVideo(preset, aspectRatio)
             if (config.degraded) {
                 notifyMain {
                     listener.onNotice(
@@ -541,11 +562,12 @@ class Camera2Controller(
             val caps = CameraCapabilities(targetId, characteristics)
             capabilities = caps
             cameraId = targetId
-            val config = caps.resolveVideo(preset)
+            val config = caps.resolveVideo(preset, aspectRatio)
             publishPreviewLayout(caps, config.size)
             glRenderer?.setMirrorPreview(
                 caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
             )
+            glRenderer?.let { applyGlOrientation(it) }
             notifyMain {
                 listener.onCameraReady(caps)
                 listener.onEngineState(currentPipeline(), stabilization)
@@ -622,6 +644,7 @@ class Camera2Controller(
     }
 
     private fun closeSession() {
+        cancelPrecaptureDeadline()
         try {
             session?.stopRepeating()
         } catch (t: Throwable) {
@@ -662,8 +685,9 @@ class Camera2Controller(
             scheduleGlFallback("Mesin OpenGL tidak tersedia")
             return null
         }
-        val config = caps.resolveVideo(preset)
-        val surface = renderer.requestInputSurface(config.size.width, config.size.height)
+        val config = caps.resolveVideo(preset, aspectRatio)
+        val inputSize = caps.glInputSizeFor(config.size)
+        val surface = renderer.requestInputSurface(inputSize.width, inputSize.height)
         if (surface == null) {
             scheduleGlFallback("Surface OpenGL tidak dapat dibuat (memori GPU penuh?)")
             return null
@@ -676,6 +700,8 @@ class Camera2Controller(
         val surface = holder.surface ?: return
         if (!surface.isValid) return
         val renderer = glRenderer ?: return
+        // Rotation changes recreate/resize the SurfaceView, so the matrix is refreshed here.
+        applyGlOrientation(renderer)
         if (!glOutputAttached) {
             glOutputAttached = true
             val width = glOutputWidth.takeIf { it > 0 } ?: holder.surfaceFrame.width()
@@ -730,6 +756,20 @@ class Camera2Controller(
         glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis)
     }
 
+    /**
+     * Feeds the sensor orientation, the current display rotation and the lens facing to the GL
+     * renderer. Preview frames are rotated upright and mirrored for the front lens there; encoder
+     * frames keep the sensor orientation and rely on `setOrientationHint()`.
+     */
+    private fun applyGlOrientation(renderer: CameraGlRenderer) {
+        val caps = capabilities ?: return
+        renderer.setOrientation(
+            caps.sensorOrientation,
+            displayRotationDegrees(),
+            caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+        )
+    }
+
     // ---------------------------------------------------------------- fast shutter hint
 
     /** AE observation used to bias the shutter towards 1/(2·fps) while Smooth+ is active. */
@@ -766,7 +806,7 @@ class Camera2Controller(
         return session != null
     }
 
-    private fun currentFps(): Int = capabilities?.resolveVideo(preset)?.fps ?: 30
+    private fun currentFps(): Int = capabilities?.resolveVideo(preset, aspectRatio)?.fps ?: 30
 
     private val fastShutterCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -779,6 +819,141 @@ class Camera2Controller(
     }
 
     // ---------------------------------------------------------------- capture helpers
+
+    /**
+     * Locks focus (and starts an AE precapture) before the still is taken. A
+     * `TEMPLATE_STILL_CAPTURE` fired while AF is still hunting is the usual reason a 12 MP photo
+     * comes out soft, so the capture waits for `FOCUSED_LOCKED`/`NOT_FOCUSED_LOCKED` or for
+     * [PRECAPTURE_TIMEOUT_MS], whichever comes first.
+     */
+    private fun startPrecapture(
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        preview: Surface,
+        caps: CameraCapabilities
+    ) {
+        val manualFocus = manual.isPro && manual.manualFocus
+        if (!caps.supportsAutoFocus || manualFocus) {
+            captureStill(device, session, caps)
+            return
+        }
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(preview)
+                applyPreviewSettings(this, caps)
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                set(
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+                )
+            }
+            session.capture(builder.build(), precaptureCallback, cameraHandler)
+        } catch (t: Throwable) {
+            Log.w(TAG, "AF precapture rejected, capturing immediately", t)
+            captureStill(device, session, caps)
+            return
+        }
+        val deadline = Runnable { captureStill(device, session, caps) }
+        precaptureDeadline = deadline
+        cameraHandler.postDelayed(deadline, PRECAPTURE_TIMEOUT_MS)
+    }
+
+    private val precaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (!capturingPhoto || photoCaptureIssued) return
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            val settled = afState == null ||
+                afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                afState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            if (!settled) return
+            val caps = capabilities ?: return
+            val device = cameraDevice ?: return
+            captureStill(device, session, caps)
+        }
+    }
+
+    private fun captureStill(
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        caps: CameraCapabilities
+    ) {
+        if (photoCaptureIssued) return
+        photoCaptureIssued = true
+        cancelPrecaptureDeadline()
+        val reader = photoReader
+        if (reader == null) {
+            failPhoto("Sesi foto tidak tersedia")
+            return
+        }
+        try {
+            session.capture(
+                buildStillRequest(device, reader.surface, caps, highQuality = true),
+                null,
+                cameraHandler
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "High-quality still request rejected, retrying plain", t)
+            try {
+                session.capture(
+                    buildStillRequest(device, reader.surface, caps, highQuality = false),
+                    null,
+                    cameraHandler
+                )
+            } catch (t2: Throwable) {
+                Log.e(TAG, "Still capture failed", t2)
+                failPhoto("Gagal memotret")
+            }
+        }
+    }
+
+    private fun buildStillRequest(
+        device: CameraDevice,
+        target: Surface,
+        caps: CameraCapabilities,
+        highQuality: Boolean
+    ): CaptureRequest =
+        device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(target)
+            applyBaseSettings(this, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            if (highQuality) applyStillQuality(this, caps)
+            // AF/AE stay locked from the precapture trigger; IDLE keeps the lock on this frame.
+            set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
+            set(CaptureRequest.JPEG_QUALITY, JPEG_QUALITY)
+        }.build()
+
+    /**
+     * Swaps the preview's "flat" OFF processing for the slowest still pipeline the sensor
+     * advertises. EDGE/NR HIGH_QUALITY are what remove the soft, blotchy look of indoor shots;
+     * COLOR_CORRECTION and TONEMAP HIGH_QUALITY have no availability list (mandatory modes), so the
+     * caller retries without them if the device still rejects the request.
+     */
+    private fun applyStillQuality(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        if (caps.supportsEdgeHighQuality) {
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        }
+        if (caps.supportsNoiseReductionHighQuality) {
+            builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+        }
+        builder.set(
+            CaptureRequest.COLOR_CORRECTION_MODE,
+            CameraMetadata.COLOR_CORRECTION_MODE_HIGH_QUALITY
+        )
+        builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+    }
+
+    private fun cancelPrecaptureDeadline() {
+        precaptureDeadline?.let { cameraHandler.removeCallbacks(it) }
+        precaptureDeadline = null
+    }
 
     private fun handlePhoto(reader: ImageReader) {
         val image = try {
@@ -805,15 +980,19 @@ class Camera2Controller(
             reader.close()
             photoReader = null
             capturingPhoto = false
+            photoCaptureIssued = false
+            cancelPrecaptureDeadline()
             notifyMain { listener.onPhotoCaptureState(false) }
             createPreviewSession()
         }
     }
 
     private fun failPhoto(message: String) {
+        cancelPrecaptureDeadline()
         photoReader?.close()
         photoReader = null
         capturingPhoto = false
+        photoCaptureIssued = false
         notifyMain {
             listener.onPhotoCaptureState(false)
             listener.onError(message)
@@ -952,15 +1131,25 @@ class Camera2Controller(
     // ---------------------------------------------------------------- request builders
 
     private fun applyPreviewSettings(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
-        val config = caps.resolveVideo(preset)
+        applyBaseSettings(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        // The live preview deliberately runs the flat ISP profile; stills opt into HIGH_QUALITY.
+        applyProcessing(builder, caps)
+    }
+
+    /** 3A, fps range and stabilisation shared by the preview, record and still requests. */
+    private fun applyBaseSettings(
+        builder: CaptureRequest.Builder,
+        caps: CameraCapabilities,
+        afMode: Int
+    ) {
+        val config = caps.resolveVideo(preset, aspectRatio)
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(
             CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
             if (config.highSpeed) config.fpsRange else caps.fpsRangeFor(config.fps)
         )
-        applyManualControls(builder, caps, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        applyManualControls(builder, caps, afMode)
         applyStabilization(builder, caps, config.highSpeed)
-        applyProcessing(builder, caps)
     }
 
     private fun applyRecordSettings(builder: CaptureRequest.Builder, config: ResolvedVideoConfig) {
@@ -1093,7 +1282,7 @@ class Camera2Controller(
                     mediaRecorder?.surface?.let { addTarget(it) }
                 }
                 if (recording) {
-                    applyRecordSettings(this, caps.resolveVideo(preset))
+                    applyRecordSettings(this, caps.resolveVideo(preset, aspectRatio))
                 } else {
                     applyPreviewSettings(this, caps)
                 }
@@ -1193,5 +1382,11 @@ class Camera2Controller(
         const val AMPLITUDE_INTERVAL_MS = 100L
         const val FAST_SHUTTER_INTERVAL_MS = 1200L
         const val FAST_SHUTTER_HOLD_MS = 4000L
+
+        /** How long the still waits for AF/AE to settle before capturing anyway. */
+        const val PRECAPTURE_TIMEOUT_MS = 1500L
+
+        /** Highest JPEG quality; the encoder still caps the file at the advertised size. */
+        const val JPEG_QUALITY = 98.toByte()
     }
 }

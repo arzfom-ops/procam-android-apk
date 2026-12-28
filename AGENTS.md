@@ -6,7 +6,8 @@ Target device TECNO CM7 (Android 16 / SDK 36), cameras `0` (back) and `1` (front
 Product requirements live in `PRD.md`, architecture in `DOCUMENTATION.md`, privacy rules in
 `SECURITY.md`. Phase 1 = camera foundation + APK CI (done); Phase 2 = external USB audio routing,
 audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + hybrid
-OIS/gyro-EIS (done). Next in the PRD: GPU-graded JPEG/RAW capture.
+OIS/gyro-EIS (done); Phase 3.5 = orientation/duration/aspect-ratio/photo-quality fixes from field
+testing (done). Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -19,6 +20,7 @@ OIS/gyro-EIS (done). Next in the PRD: GPU-graded JPEG/RAW capture.
 ```bash
 export ANDROID_HOME=/path/to/android-sdk   # needs platforms;android-36 + build-tools;36.0.0
 ./gradlew --console=plain assembleDebug    # APK: app/build/outputs/apk/debug/app-debug.apk
+./gradlew --console=plain testDebugUnitTest  # JVM tests: gl/PreviewGeometry + gl/EncoderClock
 ```
 CI (`.github/workflows/build-apk.yml`) runs the same command on push to `main` and uploads the
 artifact `procam-debug-apk`.
@@ -88,3 +90,30 @@ artifact `procam-debug-apk`.
   `scaleX = -cover`.
 - Photos (JPEG) are still captured straight from the ImageReader without the shader — GPU-graded
   stills are a follow-up, do not assume `colorProfile` affects `takePhoto()`.
+- Orientation (Phase 3.5): `PreviewGeometry.rotationDegrees()` is the single source of truth —
+  back = `sensor - display`, front = `sensor + display` (mirror applied afterwards in screen
+  space). `CameraGlRenderer` builds `MVP = Rz(EIS) · T · S(cover, mirror) · Rz(-rotation)`; the
+  rotation must stay right-most. `Camera2Controller.applyGlOrientation()` pushes sensor/display/
+  facing into the renderer on open, on `surfaceChanged` and before `startRecording()`.
+- The GL **encoder** surface is never rotated or mirrored: frames stay in sensor orientation and
+  `MediaRecorder.setOrientationHint()` rotates the file. Rotating inside the landscape encoder
+  surface would letterbox the video.
+- `CameraGlRenderer` quad uses the Android texcoord convention (`v = 0` = top row) plus
+  `getTransformMatrix()` as `uTexMatrix`; never add another Y flip — that is what made the preview
+  appear upside down.
+- Encoder presentation timestamps must be **relative to the first frame** (`EncoderClock`). Feeding
+  `SurfaceTexture.timestamp` (uptime ns) to `eglPresentationTimeANDROID` makes MediaRecorder write a
+  ~1 hour duration for a 10 s clip. `EglCore.swapBuffers` treats `0` as a valid timestamp.
+- `AspectRatio` (`4:3` / `16:9`) is part of the negotiated geometry: always call
+  `CameraCapabilities.resolveVideo(preset, aspect)` and `photoSize(aspect)`. The GL OES surface uses
+  `glInputSizeFor(videoSize)` (video size when the sensor advertises it as a preview size, else the
+  closest preview size) so a MediaRecorder-only size can never reach `createCaptureSession()`.
+- The Compose viewfinder rectangle (`viewfinderModifier` in `CameraScreen`) is shared by the
+  preview, the 3x3 grid and the horizon overlay; `state.aspectRatio.portraitRatio` is the
+  `aspectRatio()` value. Switching ratio recreates the OES `SurfaceTexture` (sizes change) and is
+  blocked while recording or capturing.
+- Still capture (Phase 3.5): the preview intentionally runs `EDGE_MODE_OFF`/`NOISE_REDUCTION_MODE_OFF`
+  (`applyProcessing`), so stills must use `applyBaseSettings()` + `applyStillQuality()` instead of
+  `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
+  `CONTROL_AF_TRIGGER_START` + `AE_PRECAPTURE_TRIGGER_START`, `FOCUSED_LOCKED` or 1.5 s timeout) and
+  `fastShutter.reset()` runs before every still.

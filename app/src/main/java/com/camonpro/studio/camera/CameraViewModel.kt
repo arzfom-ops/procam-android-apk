@@ -36,6 +36,7 @@ data class CameraUiState(
     val previewAspect: Float = 16f / 9f,
     val previewSize: Size? = null,
     val photoSize: Size? = null,
+    val aspectRatio: AspectRatio = AspectRatio.defaultFor(CaptureMode.PHOTO),
     val presets: List<PresetOption> = emptyList(),
     val selectedPresetId: String = CameraPresets.DEFAULT_PRESET.id,
     val mode: CaptureMode = CaptureMode.PHOTO,
@@ -76,8 +77,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val listener: Camera2Controller.Listener = object : Camera2Controller.Listener {
 
         override fun onCameraReady(capabilities: CameraCapabilities) {
+            val aspect = _state.value.aspectRatio
             val options = CameraPresets.VIDEO_PRESETS.map {
-                PresetOption(it, capabilities.resolveVideo(it))
+                PresetOption(it, capabilities.resolveVideo(it, aspect))
             }
             val profile = capabilities.manualProfile()
             val clamped = capabilities.clampManual(_state.value.manual)
@@ -92,7 +94,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     lensFacing = capabilities.lensFacing,
                     hardwareLevel = capabilities.hardwareLevelLabel,
                     supportsRaw = capabilities.supportsRaw,
-                    photoSize = capabilities.photoSize(),
+                    photoSize = capabilities.photoSize(current.aspectRatio),
                     presets = options,
                     selectedPresetId = selected,
                     profile = profile,
@@ -206,6 +208,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         controller.setMode(mode)
         _state.update { it.copy(mode = mode) }
+        if (mode == CaptureMode.VIDEO && _state.value.aspectRatio != AspectRatio.RATIO_16_9) {
+            setAspectRatio(AspectRatio.RATIO_16_9)
+        }
+    }
+
+    /** 4:3 / 16:9 toggle: preview, still and video sizes are renegotiated for the new ratio. */
+    fun setAspectRatio(aspect: AspectRatio) {
+        val current = _state.value
+        if (current.aspectRatio == aspect) return
+        if (current.isRecording) {
+            showNotice("Hentikan rekaman sebelum mengganti rasio")
+            return
+        }
+        if (current.capturingPhoto) {
+            showNotice("Tunggu foto selesai sebelum mengganti rasio")
+            return
+        }
+        _state.update { it.copy(aspectRatio = aspect) }
+        controller.setAspectRatio(aspect)
     }
 
     fun onShutterPressed() {

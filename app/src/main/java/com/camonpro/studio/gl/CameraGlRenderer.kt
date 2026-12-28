@@ -5,7 +5,6 @@ import android.opengl.EGL14
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
-import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -24,10 +23,13 @@ import java.util.concurrent.TimeUnit
  * Camera2 writes into an external OES [SurfaceTexture]; every frame is colour graded by the
  * [ColorShaders] program and drawn twice from the same texture:
  *
- * 1. the preview window surface (`SurfaceView`), cover-fitted, optionally mirrored for the front
- *    camera and cropped/rotated by the gyro-EIS matrix;
- * 2. the `MediaRecorder` input surface while recording, never mirrored, so the saved file keeps the
- *    same look as the screen.
+ * 1. the preview window surface (`SurfaceView`), rotated upright for the current display
+ *    (`sensorOrientation - displayRotation`), cover-fitted, mirrored for the front camera and
+ *    cropped/rotated by the gyro-EIS matrix;
+ * 2. the `MediaRecorder` input surface while recording, in sensor orientation and never mirrored,
+ *    so the saved file stays readable and `setOrientationHint()` can rotate it at playback time.
+ *    Encoder frames carry timestamps relative to the first frame of the recording, otherwise
+ *    MediaRecorder muxes the uptime clock into the MP4 duration.
  *
  * Nothing is allocated per frame: matrices, uniform reads and the vertex buffer are pre-allocated
  * fields, and the frame loop only reuses them. This matters on the TECNO CM7 where only ~2 GB of
@@ -64,6 +66,15 @@ class CameraGlRenderer(private val listener: Listener) {
 
     @Volatile
     private var mirrorPreview = false
+
+    @Volatile
+    private var sensorOrientation = 90
+
+    @Volatile
+    private var displayRotationDegrees = 0
+
+    @Volatile
+    private var frontFacing = false
 
     @Volatile
     private var eisEnabled = false
@@ -119,6 +130,12 @@ class CameraGlRenderer(private val listener: Listener) {
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderWidth = 0
     private var encoderHeight = 0
+
+    /**
+     * Clock origin of the running recording; `SurfaceTexture.timestamp` counts nanoseconds since
+     * boot and must never reach `eglPresentationTimeANDROID` as-is (see [EncoderClock]).
+     */
+    private val encoderClock = EncoderClock()
 
     private val texMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
@@ -178,6 +195,19 @@ class CameraGlRenderer(private val listener: Listener) {
 
     fun setMirrorPreview(mirror: Boolean) {
         mirrorPreview = mirror
+    }
+
+    /**
+     * Geometry of the current camera/screen pair, taken from
+     * `CameraCharacteristics.SENSOR_ORIENTATION` and the display rotation. The preview is rotated
+     * by `sensorOrientation - displayRotation` (front: `sensorOrientation + displayRotation`) and
+     * mirrored horizontally; the encoder output stays in sensor orientation and relies on
+     * `MediaRecorder.setOrientationHint()` instead.
+     */
+    fun setOrientation(sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean) {
+        this.sensorOrientation = sensorOrientation
+        this.displayRotationDegrees = displayRotationDegrees
+        this.frontFacing = frontFacing
     }
 
     /** Enables the memcpy-free gyro-EIS crop; [stabilizer] may be null to disable. */
@@ -246,7 +276,9 @@ class CameraGlRenderer(private val listener: Listener) {
     }
 
     fun setEncoderEnabled(enabled: Boolean) {
-        encoderActive = enabled && encoderEglSurface != EGL14.EGL_NO_SURFACE
+        val active = enabled && encoderEglSurface != EGL14.EGL_NO_SURFACE
+        if (active && !encoderActive) encoderClock.reset()
+        encoderActive = active
     }
 
     /** Destroys the encoder EGL surface; waits briefly so `MediaRecorder` is not left dangling. */
@@ -381,6 +413,9 @@ class CameraGlRenderer(private val listener: Listener) {
     }
 
     private fun setupQuad() {
+        // Texture coordinates use the Android graphics convention (v = 0 is the top row of the
+        // image); SurfaceTexture.getTransformMatrix() converts them to GL texture space, so the
+        // buffer is never flipped on the Y axis.
         val quad = floatArrayOf(
             -1f, -1f, 0f, 1f,
             1f, -1f, 1f, 1f,
@@ -503,6 +538,7 @@ class CameraGlRenderer(private val listener: Listener) {
 
     private fun releaseEncoderLocked() {
         encoderActive = false
+        encoderClock.reset()
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
             egl.makeNothingCurrent()
             egl.releaseSurface(encoderEglSurface)
@@ -546,42 +582,72 @@ class CameraGlRenderer(private val listener: Listener) {
             if (egl.makeCurrent(encoderEglSurface)) {
                 GLES20.glViewport(0, 0, encoderWidth, encoderHeight)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                composeMatrix(mvpMatrix, 1f, 1f)
+                composeEncoderMatrix(mvpMatrix)
                 drawQuad(mvpMatrix, grade)
-                egl.swapBuffers(encoderEglSurface, timestamp)
+                egl.swapBuffers(encoderEglSurface, encoderClock.presentationTime(timestamp))
             }
             egl.makeCurrent(target)
         }
     }
 
-    /** Cover-fit the camera aspect into the SurfaceView viewport, mirroring X for the front lens. */
+    /**
+     * Cover-fit the camera aspect into the SurfaceView viewport, upright for the current display
+     * rotation and mirrored X for the front lens.
+     */
     private fun composePreviewMatrix(out: FloatArray) {
-        val videoAspect = if (inputHeight > 0) inputWidth.toFloat() / inputHeight else 16f / 9f
+        val rotation = PreviewGeometry.rotationDegrees(
+            sensorOrientation = sensorOrientation,
+            displayRotationDegrees = displayRotationDegrees,
+            frontFacing = frontFacing
+        )
+        val videoAspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
         val viewAspect = if (outputHeight > 0) outputWidth.toFloat() / outputHeight else videoAspect
-        val baseX: Float
-        val baseY: Float
-        if (viewAspect > videoAspect) {
-            baseX = videoAspect / viewAspect
-            baseY = 1f
-        } else {
-            baseX = 1f
-            baseY = viewAspect / videoAspect
-        }
-        composeMatrix(out, if (mirrorPreview) -baseX else baseX, baseY)
+        val scale = PreviewGeometry.coverScale(videoAspect, viewAspect)
+        composeMatrix(
+            out = out,
+            baseX = if (mirrorPreview) -scale[0] else scale[0],
+            baseY = scale[1],
+            rotationDegrees = rotation
+        )
     }
 
-    /** M = rotation * translation * (crop zoom * cover/mirror scale); pan is clamped upstream. */
-    private fun composeMatrix(out: FloatArray, baseX: Float, baseY: Float) {
-        Matrix.setIdentityM(out, 0)
+    /**
+     * Encoder frames keep the sensor orientation: rotating them inside the landscape encoder
+     * surface would letterbox the picture. `MediaRecorder.setOrientationHint()` carries the
+     * rotation instead, and the file stays readable when mirrored previews are on screen. The
+     * cover-fit only kicks in if the preview buffer and the recorder disagree on the aspect.
+     */
+    private fun composeEncoderMatrix(out: FloatArray) {
+        val inputAspect = if (inputHeight > 0) inputWidth.toFloat() / inputHeight else 16f / 9f
+        val encoderAspect =
+            if (encoderHeight > 0) encoderWidth.toFloat() / encoderHeight else inputAspect
+        val scale = PreviewGeometry.coverScale(inputAspect, encoderAspect)
+        composeMatrix(out, scale[0], scale[1], 0)
+    }
+
+    /** M = [EIS roll/pan] · cover/mirror scale · sensor rotation (see [PreviewGeometry]). */
+    private fun composeMatrix(out: FloatArray, baseX: Float, baseY: Float, rotationDegrees: Int) {
+        var roll = 0f
+        var panX = 0f
+        var panY = 0f
         if (eisEnabled) {
             val stabilizer = stabilizer
             if (stabilizer != null && stabilizer.readOffset(offsetBuffer)) {
-                Matrix.rotateM(out, 0, -offsetBuffer[0], 0f, 0f, 1f)
-                Matrix.translateM(out, 0, -offsetBuffer[1], -offsetBuffer[2], 0f)
+                roll = -offsetBuffer[0]
+                panX = -offsetBuffer[1]
+                panY = -offsetBuffer[2]
             }
         }
-        val zoom = if (eisEnabled) EIS_CROP_ZOOM else 1f
-        Matrix.scaleM(out, 0, zoom * baseX, zoom * baseY, 1f)
+        PreviewGeometry.buildMvp(
+            out = out,
+            baseX = baseX,
+            baseY = baseY,
+            rotationDegrees = rotationDegrees,
+            eisRollDegrees = roll,
+            eisPanX = panX,
+            eisPanY = panY,
+            zoom = if (eisEnabled) EIS_CROP_ZOOM else 1f
+        )
     }
 
     private fun drawQuad(mvp: FloatArray, grade: ColorGrade) {
