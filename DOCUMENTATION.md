@@ -152,10 +152,11 @@ belakang dan `sensorOrientation + displayRotation` untuk kamera depan (mirror di
 rotasi, di ruang layar — konvensi yang sama dengan `Camera.setDisplayOrientation()`).
 `CameraGlRenderer` menyusun `MVP = Rz(EIS roll) · T(pan) · S(cover, mirror) · Rz(-rotasi)`:
 `SurfaceTexture.getTransformMatrix()` tetap menjadi `uTexMatrix` (tidak ada flip Y tambahan —
-kuad memakai konvensi `v = 0` di baris atas gambar), sedangkan rotasi ada di suku paling kanan
-sehingga terjadi di frame buffer sensor. Encoder **tidak** dirotasi dan **tidak** dimirror: frame
-ditulis dalam orientasi sensor dan `MediaRecorder.setOrientationHint()` (dihitung ulang saat
-`startRecording()`) yang memutar file saat diputar, baik di jalur GL maupun DIRECT.
+kuad memakai konvensi OpenGL standar dengan `v = 0` di baris bawah gambar), sedangkan rotasi ada
+di suku paling kanan sehingga terjadi di frame buffer sensor. Encoder **tidak** dirotasi dan
+**tidak** dimirror: frame ditulis dalam orientasi sensor dan
+`MediaRecorder.setOrientationHint()` (dihitung ulang saat `startRecording()`) yang memutar file saat
+diputar, baik di jalur GL maupun DIRECT.
 
 **2. Durasi rekaman.** `EncoderClock` mengubah `SurfaceTexture.timestamp` (CLOCK_MONOTONIC sejak
 boot) menjadi waktu relatif terhadap frame pertama rekaman, selalu naik minimal 1 ns. Sebelumnya
