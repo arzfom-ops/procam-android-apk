@@ -104,6 +104,13 @@ artifact `procam-debug-apk`.
 - Encoder presentation timestamps must be **relative to the first frame** (`EncoderClock`). Feeding
   `SurfaceTexture.timestamp` (uptime ns) to `eglPresentationTimeANDROID` makes MediaRecorder write a
   ~1 hour duration for a 10 s clip. `EglCore.swapBuffers` treats `0` as a valid timestamp.
+- Recording teardown: `Camera2Controller` keeps the MediaStore descriptor in `recordingPfd` and
+  closes it only after `MediaRecorder.release()`; `CameraGlRenderer.pauseEncoderAndWait()` is the
+  GL-thread barrier that guarantees no `eglSwapBuffers` is in flight before `recorder.stop()`.
+  `encoderFrameCount()` distinguishes "no frame reached the encoder" from a muxer failure.
+- Cold CI dependency resolution can hit Maven Central HTTP 429. `org.gradle.parallel=false` plus
+  `org.gradle.internal.repository.max.tentatives` / `initial.backoff` in `gradle.properties` retry
+  with backoff; the Compose compiler plugin must stay on the Kotlin version bundled with AGP 9.
 - `AspectRatio` (`4:3` / `16:9`) is part of the negotiated geometry: always call
   `CameraCapabilities.resolveVideo(preset, aspect)` and `photoSize(aspect)`. The GL OES surface uses
   `glInputSizeFor(videoSize)` (video size when the sensor advertises it as a preview size, else the

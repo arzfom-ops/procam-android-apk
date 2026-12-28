@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
@@ -112,6 +113,9 @@ class Camera2Controller(
     private var precaptureDeadline: Runnable? = null
 
     private var mediaRecorder: MediaRecorder? = null
+
+    /** MediaStore descriptor handed to the recorder; closed only after `release()`. */
+    private var recordingPfd: ParcelFileDescriptor? = null
     private var pendingVideo: MediaStoreSaver.PendingVideo? = null
     private var recordingStartMs = 0L
     private var recording = false

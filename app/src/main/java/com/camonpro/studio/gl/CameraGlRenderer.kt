@@ -280,9 +280,29 @@ class CameraGlRenderer(private val listener: Listener) {
 
     fun setEncoderEnabled(enabled: Boolean) {
         val active = enabled && encoderEglSurface != EGL14.EGL_NO_SURFACE
-        if (active && !encoderActive) encoderClock.reset()
+        if (active && !encoderActive) {
+            encoderFrames = 0L
+            encoderClock.reset()
+        }
         encoderActive = active
     }
+
+    /**
+     * Stops feeding the encoder and waits for the frame in flight, so `MediaRecorder.stop()` never
+     * runs while `eglSwapBuffers` still owns the recorder surface.
+     */
+    fun pauseEncoderAndWait() {
+        encoderActive = false
+        val handler = renderHandler ?: return
+        val latch = CountDownLatch(1)
+        val posted = handler.post { latch.countDown() }
+        if (posted) {
+            runCatching { latch.await(ENCODER_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    /** Frames written to the encoder during the current recording; 0 means nothing was muxed. */
+    fun encoderFrameCount(): Long = encoderFrames
 
     /** Destroys the encoder EGL surface; waits briefly so `MediaRecorder` is not left dangling. */
     fun releaseEncoder() {
