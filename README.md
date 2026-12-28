@@ -1,1 +1,59 @@
-# procam-android-apk
+# CamonPro Studio — Android Native Camera
+
+Aplikasi kamera native **Kotlin + Jetpack Compose (Material 3) + Camera2 API** untuk
+TECNO CM7 (Camon 40 Pro 5G, Android 16 / SDK 36). Dokumen acuan proyek:
+[PRD.md](PRD.md), [DOCUMENTATION.md](DOCUMENTATION.md), [SECURITY.md](SECURITY.md).
+
+## Status: Fase 1 — Core Camera Foundation & CI/CD
+
+- Preview fullscreen aspect-correct (TextureView, uniform cover-scale, tanpa gambar gepeng)
+- Switch kamera **ID 0 (Belakang) ↔ ID 1 (Depan)** yang aman (tanpa crash)
+- Deteksi kapabilitas dinamis dari `StreamConfigurationMap` + `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES`
+- Preset video: `4K 30`, `2K 30`, `1080p 30`, `1080p 24`, `1080p 60*`, `720p 60*` (eksperimental)
+- 3-Tier FPS Engine: high-speed session → standard session FPS tertinggi → fallback aman + notifikasi UI
+- Mode Foto (JPEG resolusi maksimum) dan mode Video (MP4 H.264/HEVC) langsung ke
+  `MediaStore` (`DCIM/CamonProStudio`, scoped storage, tanpa `MANAGE_EXTERNAL_STORAGE`)
+- Tombol shutter responsif + indikator durasi `REC mm:ss`
+
+Di luar cakupan Fase 1 (lihat PRD): OpenGL shader/color science, Gyro-EIS, USB audio routing,
+kontrol manual ISO/Shutter, auto-mirroring kamera depan.
+
+## Build lokal
+
+Prasyarat: JDK 17 atau 21, Android SDK `platforms;android-36` + `build-tools;36.0.0`.
+
+```bash
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Build otomatis (GitHub Actions)
+
+`.github/workflows/build-apk.yml` berjalan pada setiap push ke `main` (dan PR / manual
+dispatch): setup JDK 21 + Android SDK 36, jalankan `./gradlew assembleDebug`, lalu unggah
+`app/build/outputs/apk/debug/app-debug.apk` sebagai artifact **`procam-debug-apk`**.
+
+## Struktur kode
+
+```text
+app/src/main/java/com/camonpro/studio/
+├── MainActivity.kt                 # Entry point + keep-screen-on + edge-to-edge
+├── camera/
+│   ├── Camera2Controller.kt        # CameraDevice, capture session, foto, rekaman, switch kamera
+│   ├── CameraCapabilities.kt       # Negosiasi resolusi/FPS dari StreamConfigurationMap
+│   ├── CameraPresets.kt            # Definisi preset video (resolusi, fps, bitrate, codec)
+│   └── CameraViewModel.kt          # State UI (preset, mode, timer rekaman, notifikasi)
+├── storage/
+│   └── MediaStoreSaver.kt          # Simpan JPEG/MP4 ke MediaStore (API 26–36)
+└── ui/
+    ├── CameraScreen.kt             # Preview fullscreen, chip preset, shutter, overlay REC
+    ├── PermissionGate.kt           # Alur izin runtime yang bersih
+    └── theme/Theme.kt              # Tema Material 3 gelap
+```
+
+## Izin aplikasi
+
+`CAMERA`, `RECORD_AUDIO`, `HIGH_SAMPLING_RATE_SENSORS`, dan `WRITE_EXTERNAL_STORAGE`
+(`maxSdkVersion=28`, hanya untuk Android 8/9). Tidak ada izin `INTERNET`, lokasi, atau
+`MANAGE_EXTERNAL_STORAGE`.
