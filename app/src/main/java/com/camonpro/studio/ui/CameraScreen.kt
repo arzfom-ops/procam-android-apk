@@ -133,21 +133,37 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
             Spacer(Modifier.weight(1f))
-            if (state.proMode) {
-                ProPanel(
+            // Dark gradient keeps the controls readable over bright preview frames.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.55f),
+                                Color.Black.copy(alpha = 0.88f)
+                            )
+                        )
+                    )
+                    .padding(top = 28.dp)
+            ) {
+                if (state.proMode) {
+                    ProPanel(
+                        state = state,
+                        viewModel = viewModel,
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                ColorEnginePanel(
                     state = state,
                     viewModel = viewModel,
                     modifier = Modifier.padding(horizontal = 12.dp)
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
+                BottomControls(state = state, viewModel = viewModel)
             }
-            ColorEnginePanel(
-                state = state,
-                viewModel = viewModel,
-                modifier = Modifier.padding(horizontal = 12.dp)
-            )
-            Spacer(Modifier.height(8.dp))
-            BottomControls(state = state, viewModel = viewModel)
         }
 
         state.notice?.let { message ->
@@ -285,7 +301,7 @@ private fun TopBar(state: CameraUiState, viewModel: CameraViewModel) {
                 PillButton(
                     label = ratio.label,
                     selected = state.aspectRatio == ratio,
-                    enabled = state.ready && !state.isRecording,
+                    enabled = state.ready && !state.isRecording && !state.capturingPhoto,
                     onClick = { viewModel.setAspectRatio(ratio) }
                 )
             }
@@ -517,8 +533,10 @@ private fun ColorEnginePanel(
             val hasHwStab = state.oisAvailable || state.videoStabilizationAvailable
             StabilizationMode.entries.forEach { mode ->
                 val chipEnabled = state.ready && (mode != StabilizationMode.OIS || hasHwStab)
+                // The front lens has no OIS on the CM7; say so instead of offering a dead chip.
+                val label = if (mode == StabilizationMode.OIS && !hasHwStab) "NO-HW" else mode.chipLabel
                 ToggleChip(
-                    label = mode.chipLabel,
+                    label = label,
                     selected = state.stabilization == mode && chipEnabled,
                     enabled = chipEnabled,
                     onClick = { viewModel.selectStabilization(mode) }
