@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -107,6 +108,9 @@ class Camera2Controller(
     private var manual: ManualSettings = ManualSettings()
     private var colorProfile: ColorProfile = ColorProfile.NATURAL
     private var stabilization: StabilizationMode = StabilizationMode.OIS
+
+    /** Zoom ratio requested by the UI; always clamped through [CameraCapabilities.clampZoom]. */
+    private var zoomRatio = 1f
 
     private var photoReader: ImageReader? = null
     private var capturingPhoto = false
@@ -345,12 +349,27 @@ class Camera2Controller(
             fastShutter.reset()
             updateGyroState()
             refreshRepeatingRequest()
-            if (newMode == StabilizationMode.SMOOTH && !useGlPipeline) {
+            if (newMode.usesGyroEis && !useGlPipeline) {
                 notifyMain {
                     listener.onNotice("Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware")
                 }
             }
             notifyMain { listener.onEngineState(currentPipeline(), stabilization) }
+        }
+    }
+
+    /**
+     * Applies a zoom ratio to the running preview/record request. The value is clamped to the
+     * sensor's `CONTROL_ZOOM_RATIO_RANGE`, so a pinch past the advertised limits cannot make
+     * Camera2 reject the request. Switching lenses resets it to 1x (see [openInternal]).
+     */
+    fun setZoom(ratio: Float) {
+        cameraHandler.post {
+            val caps = capabilities ?: return@post
+            val clamped = caps.clampZoom(ratio)
+            if (clamped == zoomRatio) return@post
+            zoomRatio = clamped
+            refreshRepeatingRequest()
         }
     }
 
@@ -571,6 +590,8 @@ class Camera2Controller(
             val caps = CameraCapabilities(targetId, characteristics)
             capabilities = caps
             cameraId = targetId
+            // Zoom ranges differ per lens (and a front sensor usually has none): start at 1x.
+            zoomRatio = caps.clampZoom(1f)
             val config = caps.resolveVideo(preset, aspectRatio)
             publishPreviewLayout(caps, config.size)
             glRenderer?.setMirrorPreview(
@@ -758,9 +779,10 @@ class Camera2Controller(
 
     /** Gyro-EIS only runs inside the OpenGL pipeline; OIS is pure Camera2 metadata. */
     private fun updateGyroState() {
-        val eis = stabilization == StabilizationMode.SMOOTH &&
+        val eis = stabilization.usesGyroEis &&
             useGlPipeline &&
             gyroStabilizer.isAvailable
+        gyroStabilizer.setTuning(StabilizerTuning.forMode(stabilization))
         gyroStabilizer.setEnabled(eis)
         glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis)
     }
@@ -807,7 +829,7 @@ class Camera2Controller(
     }
 
     private fun fastShutterEnabled(): Boolean {
-        if (stabilization != StabilizationMode.SMOOTH) return false
+        if (!stabilization.usesGyroEis) return false
         if (manual.isPro) return false
         if (highSpeedSession || capturingPhoto) return false
         val caps = capabilities ?: return false
@@ -1223,7 +1245,7 @@ class Camera2Controller(
         applyProcessing(builder, caps)
     }
 
-    /** 3A, fps range and stabilisation shared by the preview, record and still requests. */
+    /** 3A, fps range, zoom and stabilisation shared by the preview, record and still requests. */
     private fun applyBaseSettings(
         builder: CaptureRequest.Builder,
         caps: CameraCapabilities,
@@ -1231,10 +1253,8 @@ class Camera2Controller(
     ) {
         val config = caps.resolveVideo(preset, aspectRatio)
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(
-            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-            if (config.highSpeed) config.fpsRange else caps.fpsRangeFor(config.fps)
-        )
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange(caps, config))
+        applyZoom(builder, caps, config.highSpeed)
         applyManualControls(builder, caps, afMode)
         applyStabilization(builder, caps, config.highSpeed)
     }
@@ -1242,7 +1262,8 @@ class Camera2Controller(
     private fun applyRecordSettings(builder: CaptureRequest.Builder, config: ResolvedVideoConfig) {
         val caps = capabilities ?: return
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, config.fpsRange)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange(caps, config))
+        applyZoom(builder, caps, config.highSpeed)
         // Constrained high-speed sessions only accept AUTO 3A, so manual sensor values are skipped.
         if (config.highSpeed) {
             builder.set(
@@ -1257,12 +1278,37 @@ class Camera2Controller(
     }
 
     /**
-     * Layer 1 of [StabilizationMode.SMOOTH]: hardware stabilisation.
+     * FPS range for the request. ACTION pins the highest fixed rate (30 fps on the CM7) so AE has
+     * no room to trade shutter speed for gain while the operator is moving — a slow shutter during
+     * a footstep is exactly the motion blur gyro-EIS cannot remove.
+     */
+    private fun targetFpsRange(caps: CameraCapabilities, config: ResolvedVideoConfig): Range<Int> {
+        if (config.highSpeed) return config.fpsRange
+        if (stabilization == StabilizationMode.ACTION) return caps.steadyFpsRange(config.fps)
+        return caps.fpsRangeFor(config.fps)
+    }
+
+    /**
+     * Applies the pinch/quick-zoom ratio. High-speed constrained sessions only accept a narrow set
+     * of keys, so they keep the sensor's own framing.
+     */
+    private fun applyZoom(
+        builder: CaptureRequest.Builder,
+        caps: CameraCapabilities,
+        highSpeed: Boolean
+    ) {
+        if (highSpeed || !caps.supportsZoom) return
+        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, caps.clampZoom(zoomRatio))
+    }
+
+    /**
+     * Layer 1 of [StabilizationMode.SMOOTH] / [StabilizationMode.ACTION]: hardware stabilisation.
      *
-     * OIS is preferred when the lens reports it. `CONTROL_VIDEO_STABILIZATION_MODE_ON` is only
-     * requested when OIS is not active — Camera2 rejects both at once on most devices — so the
-     * software gyro-EIS crop in `CameraGlRenderer` stays the second layer. High-speed constrained
-     * sessions reject these keys entirely.
+     * OIS is preferred when the lens reports it — ACTION keeps it on for the back camera too, it is
+     * the only layer that removes the shake before it reaches the sensor.
+     * `CONTROL_VIDEO_STABILIZATION_MODE_ON` is only requested when OIS is not active — Camera2
+     * rejects both at once on most devices — so the software gyro-EIS crop in `CameraGlRenderer`
+     * stays the second layer. High-speed constrained sessions reject these keys entirely.
      */
     private fun applyStabilization(
         builder: CaptureRequest.Builder,
@@ -1270,7 +1316,7 @@ class Camera2Controller(
         highSpeed: Boolean
     ) {
         if (highSpeed) return
-        val smooth = stabilization == StabilizationMode.SMOOTH
+        val software = stabilization.usesGyroEis
         val oisOn = stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization
         if (caps.hasOpticalStabilizationKey) {
             builder.set(
@@ -1283,7 +1329,7 @@ class Camera2Controller(
             )
         }
         if (caps.hasVideoStabilizationKey) {
-            val videoStabOn = smooth && caps.supportsVideoStabilization && !oisOn
+            val videoStabOn = software && caps.supportsVideoStabilization && !oisOn
             builder.set(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 if (videoStabOn) {

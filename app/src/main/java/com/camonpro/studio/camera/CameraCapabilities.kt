@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Range
 import android.util.Size
 import java.util.concurrent.ConcurrentHashMap
@@ -104,6 +105,31 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
 
     private val aeCompensationRange: Range<Int>? =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+
+    /**
+     * Zoom range the sensor advertises (`CONTROL_ZOOM_RATIO_RANGE`, API 30+). A logical camera that
+     * bundles an ultrawide lens reports `minZoomRatio < 1.0f`, which is what enables the `0.6x`
+     * quick-zoom chip; older devices and fixed-focus sensors report nothing and stay at 1x.
+     */
+    private val zoomRange: Range<Float>? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        } else {
+            null
+        }
+
+    val minZoomRatio: Float = zoomRange?.lower?.takeIf { it > 0f } ?: MIN_ZOOM_FALLBACK
+
+    val maxZoomRatio: Float =
+        zoomRange?.upper?.takeIf { it > 0f }?.coerceAtLeast(minZoomRatio) ?: minZoomRatio
+
+    /** True when the sensor can actually move the zoom ratio (i.e. the key is advertised). */
+    val supportsZoom: Boolean
+        get() = zoomRange != null && maxZoomRatio > minZoomRatio
+
+    /** True when the lens reaches below 1x, i.e. an ultrawide field of view is available. */
+    val hasUltraWide: Boolean
+        get() = supportsZoom && minZoomRatio < 1f
 
     private val aeCompensationStep: Float =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -297,6 +323,26 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
         return (ev / aeCompensationStep).roundToInt().coerceIn(range.lower, range.upper)
     }
 
+    /**
+     * Clamps a zoom ratio to what the sensor advertises. Values outside
+     * `CONTROL_ZOOM_RATIO_RANGE` make Camera2 reject the whole request, so every zoom value goes
+     * through here before it reaches a `CaptureRequest`.
+     */
+    fun clampZoom(ratio: Float): Float = ratio.coerceIn(minZoomRatio, maxZoomRatio)
+
+    /**
+     * Highest fixed frame-rate range the sensor advertises up to [cap] (`[30, 30]` on the TECNO
+     * CM7). ACTION locks this so AE cannot lengthen the exposure to compensate for a jolt, which is
+     * what turns running footage into a blur.
+     */
+    fun steadyFpsRange(cap: Int): Range<Int> {
+        val fixed = aeFpsRanges.filter { it.lower == it.upper && it.upper <= cap }
+        fixed.maxByOrNull { it.upper }?.let { return it }
+        val bounded = aeFpsRanges.filter { it.upper <= cap }
+        if (bounded.isNotEmpty()) return bounded.minByOrNull { it.upper - it.lower } ?: bounded.first()
+        return fpsRangeFor(cap)
+    }
+
     fun clampIso(iso: Int): Int = sensitivityRange?.let { iso.coerceIn(it.lower, it.upper) } ?: iso
 
     fun clampShutter(nanos: Long): Long =
@@ -352,5 +398,8 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     private companion object {
         /** 4:3 and 16:9 must not catch 16:10 or 5:4 buffers. */
         const val ASPECT_TOLERANCE = 0.03
+
+        /** Zoom is fixed at 1x when the sensor advertises no `CONTROL_ZOOM_RATIO_RANGE`. */
+        const val MIN_ZOOM_FALLBACK = 1f
     }
 }
