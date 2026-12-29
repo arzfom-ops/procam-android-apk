@@ -35,6 +35,7 @@ import com.camonpro.studio.gl.CameraGlRenderer
 import com.camonpro.studio.gl.ColorProfile
 import com.camonpro.studio.gl.PreviewGeometry
 import com.camonpro.studio.storage.MediaStoreSaver
+import java.io.File
 import kotlin.math.log10
 import kotlin.math.roundToInt
 
@@ -63,7 +64,23 @@ class Camera2Controller(
         fun onPhotoCaptureState(capturing: Boolean)
         fun onPhotoSaved(uri: Uri)
         fun onRecordingStarted()
-        fun onRecordingStopped(uri: Uri?, durationMs: Long, failureReason: String? = null)
+
+        /**
+         * The clip is finished. [stabilizationQueued] means an `ACTION` recording went to
+         * [onStabilizePending] instead of the album, so [uri] is null by design and not a failure.
+         */
+        fun onRecordingStopped(
+            uri: Uri?,
+            durationMs: Long,
+            failureReason: String? = null,
+            stabilizationQueued: Boolean = false
+        )
+
+        /**
+         * An `ACTION` clip is ready to be stabilised off the camera thread; the receiver owns the
+         * raw file and must delete it once it is done with it.
+         */
+        fun onStabilizePending(job: StabilizeJob) = Unit
 
         /** Live level from MediaRecorder.maxAmplitude while recording (level 0..1, dBFS). */
         fun onAudioLevel(level: Float, db: Float) = Unit
@@ -156,6 +173,21 @@ class Camera2Controller(
     private var recording = false
     private var highSpeedSession = false
     private var encoderUsesGl = false
+
+    /** Orientation hint the running clip was prepared with; reused by the offline pass. */
+    private var recordingOrientationHint = 90
+
+    /** True while the running clip is a raw `ACTION` recording waiting for post-processing. */
+    private var postProcessRecording = false
+
+    /** Scratch file that raw `ACTION` clip is recorded into; null for every other mode. */
+    private var rawVideoFile: File? = null
+
+    /** Config of the running clip, needed for the FOV the offline warp is calibrated against. */
+    private var recordingConfig: ResolvedVideoConfig? = null
+
+    /** Name the running clip (stabilised, or its raw fallback) is saved under. */
+    private var pendingDisplayName: String = ""
 
     /** Last `MediaRecorder.OnErrorListener` payload; explains a failing `stop()`. */
     @Volatile
@@ -261,6 +293,7 @@ class Camera2Controller(
         renderer.setColorProfile(colorProfile)
         renderer.setMirrorPreview(mirrorPreview)
         applyGlOrientation(renderer)
+        applyLensEnhancement(renderer)
 
         val callback = object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -417,19 +450,19 @@ class Camera2Controller(
     fun setStabilization(newMode: StabilizationMode) {
         cameraHandler.post {
             if (stabilization == newMode) return@post
+            if (recording) {
+                // ACTION owns the gyroscope for its log while a clip runs; switching mid-clip would
+                // leave the clip with a gap in the trajectory it is about to be stabilised with.
+                notifyMain { listener.onNotice("Hentikan rekaman sebelum mengganti stabilisasi") }
+                return@post
+            }
             stabilization = newMode
             fastShutter.reset()
             updateGyroState()
             refreshRepeatingRequest()
-            if (newMode.usesGyroEis && !useGlPipeline) {
+            if (newMode.usesRealtimeGyroEis && !useGlPipeline) {
                 notifyMain {
-                    listener.onNotice(
-                        if (newMode.usesPureSoftwareEis) {
-                            "ACTION butuh pipeline OpenGL: tanpa GL koreksi software tidak berjalan"
-                        } else {
-                            "Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware"
-                        }
-                    )
+                    listener.onNotice("Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware")
                 }
             }
             notifyMain { listener.onEngineState(currentPipeline(), stabilization) }
@@ -611,9 +644,31 @@ class Camera2Controller(
         try {
             // MediaRecorder needs exclusive mic access: drop AudioRecord before prepare().
             audioRouter?.suspendMeter()
-            val pending = MediaStoreSaver.createPendingVideo(context)
+            // ACTION records raw OIS frames into a scratch file and stabilises them afterwards;
+            // every other mode writes straight into its MediaStore entry as before.
+            val postProcess = stabilization.usesPostProcessStabilization &&
+                gyroStabilizer.isAvailable &&
+                !config.highSpeed
+            if (stabilization.usesPostProcessStabilization && !postProcess) {
+                notifyMain {
+                    listener.onNotice(
+                        if (config.highSpeed) {
+                            "ACTION tidak tersedia pada sesi high-speed; merekam tanpa post-stab"
+                        } else {
+                            "Giroskop tidak tersedia — merekam tanpa stabilisasi ACTION"
+                        }
+                    )
+                }
+            }
+            val pending = if (postProcess) null else MediaStoreSaver.createPendingVideo(context)
+            val rawFile = if (postProcess) MediaStoreSaver.createTempVideoFile(context) else null
+            pendingDisplayName = pending?.displayName ?: MediaStoreSaver.newDisplayName("ProCamVideo")
             pendingVideo = pending
-            val recorder = prepareRecorder(config, pending)
+            rawVideoFile = rawFile
+            postProcessRecording = postProcess
+            recordingConfig = config
+            recordingOrientationHint = jpegOrientation()
+            val recorder = prepareRecorder(config, pending, rawFile, recordingOrientationHint)
             mediaRecorder = recorder
 
             // GPU encode path: the encoder surface is fed by the shader. High-speed constrained
@@ -657,6 +712,7 @@ class Camera2Controller(
                                     recorder.start()
                                     recordingStartMs = SystemClock.elapsedRealtime()
                                     recording = true
+                                    postProcessRecording = false
                                     notifyMain { listener.onRecordingStarted() }
                                     cameraHandler.post(amplitudePoll)
                                     val request = device
@@ -699,6 +755,7 @@ class Camera2Controller(
                                 recorder.start()
                                 recordingStartMs = SystemClock.elapsedRealtime()
                                 recording = true
+                                startGyroLogIfNeeded()
                                 if (encoderUsesGl) glRenderer?.setEncoderEnabled(true)
                                 notifyMain { listener.onRecordingStarted() }
                                 cameraHandler.post(amplitudePoll)
@@ -759,6 +816,7 @@ class Camera2Controller(
             glRenderer?.let { renderer ->
                 renderer.setMirrorPreview(mirrorPreview)
                 applyGlOrientation(renderer)
+                applyLensEnhancement(renderer)
             }
             notifyMain {
                 listener.onCameraReady(caps)
@@ -793,7 +851,13 @@ class Camera2Controller(
         if (ultrawideProbed) return
         ultrawideProbed = true
         ultrawideLens = CameraCapabilities.probeUltrawideLens(cameraManager)
-        ultrawideLens?.let { Log.i(TAG, "Hidden ultrawide lens id=${it.cameraId} label=${it.zoomLabel}") }
+        ultrawideLens?.let {
+            Log.i(
+                TAG,
+                "Hidden ultrawide lens id=${it.cameraId} label=${it.zoomLabel} " +
+                    "fov=${it.horizontalFovDegrees}°"
+            )
+        }
     }
 
     private val deviceCallback = object : CameraDevice.StateCallback() {
@@ -1018,6 +1082,7 @@ class Camera2Controller(
         val renderer = glRenderer ?: return
         // Rotation changes recreate/resize the SurfaceView, so the matrix is refreshed here.
         applyGlOrientation(renderer)
+        applyLensEnhancement(renderer)
         if (!glOutputAttached) {
             glOutputAttached = true
             val width = glOutputWidth.takeIf { it > 0 } ?: holder.surfaceFrame.width()
@@ -1075,22 +1140,30 @@ class Camera2Controller(
         val caps = capabilities
         val assist = when {
             caps == null -> StabilizerAssist.NONE
-            // ACTION is the pure RockSteady-style software layer: OIS and the HAL video/crop
-            // stabilisers stay off, so the gyro integrates the sensor path 1:1 and the software
-            // correction carries the whole job at full gain.
-            stabilization.usesPureSoftwareEis -> StabilizerAssist.NONE
-            stabilization.usesGyroEis && caps.supportsPreviewStabilization ->
+            // ACTION does not run the live warp at all: it records raw OIS frames and the offline
+            // pass sizes its own crop from the clip's own trajectory.
+            stabilization.usesPostProcessStabilization -> StabilizerAssist.OIS
+            stabilization.usesRealtimeGyroEis && caps.supportsPreviewStabilization ->
                 StabilizerAssist.HARDWARE_PREVIEW
             stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization ->
                 StabilizerAssist.OIS
             else -> StabilizerAssist.NONE
         }
-        val eis = stabilization.usesGyroEis &&
+        val eis = stabilization.usesRealtimeGyroEis &&
             useGlPipeline &&
             gyroStabilizer.isAvailable
         gyroStabilizer.setTuning(StabilizerTuning.forMode(stabilization, assist))
         gyroStabilizer.setEnabled(eis)
         glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis, stabilization)
+    }
+
+    /**
+     * Tells the shader whether the hidden ultrawide sensor is the active lens. The enhancement is a
+     * uniform switch, so a lens change never recompiles the program.
+     */
+    private fun applyLensEnhancement(renderer: CameraGlRenderer) {
+        val ultrawide = ultrawideLens
+        renderer.setUltrawideEnhance(ultrawide != null && cameraId == ultrawide.cameraId)
     }
 
     /**
@@ -1342,11 +1415,13 @@ class Camera2Controller(
 
     private fun prepareRecorder(
         config: ResolvedVideoConfig,
-        pending: MediaStoreSaver.PendingVideo
+        pending: MediaStoreSaver.PendingVideo?,
+        rawFile: File?,
+        orientationHint: Int
     ): MediaRecorder {
         closeRecordingPfd()
         recorderError = null
-        val descriptor = if (pending.file == null) {
+        val descriptor = if (pending != null && pending.file == null) {
             context.contentResolver.openFileDescriptor(pending.uri, "rw")
         } else {
             null
@@ -1354,11 +1429,25 @@ class Camera2Controller(
         recordingPfd = descriptor
         return try {
             try {
-                buildRecorder(config, pending, descriptor?.fileDescriptor, useHevc = config.preset.hevc)
+                buildRecorder(
+                    config,
+                    pending,
+                    rawFile,
+                    descriptor?.fileDescriptor,
+                    orientationHint,
+                    useHevc = config.preset.hevc
+                )
             } catch (t: Throwable) {
                 if (!config.preset.hevc) throw t
                 Log.w(TAG, "HEVC encoder unavailable, falling back to H.264", t)
-                buildRecorder(config, pending, descriptor?.fileDescriptor, useHevc = false)
+                buildRecorder(
+                    config,
+                    pending,
+                    rawFile,
+                    descriptor?.fileDescriptor,
+                    orientationHint,
+                    useHevc = false
+                )
             }
         } catch (t: Throwable) {
             closeRecordingPfd()
@@ -1368,8 +1457,10 @@ class Camera2Controller(
 
     private fun buildRecorder(
         config: ResolvedVideoConfig,
-        pending: MediaStoreSaver.PendingVideo,
+        pending: MediaStoreSaver.PendingVideo?,
+        rawFile: File?,
         fileDescriptor: java.io.FileDescriptor?,
+        orientationHint: Int,
         useHevc: Boolean
     ): MediaRecorder {
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1389,10 +1480,10 @@ class Camera2Controller(
                 }
                 setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                if (fileDescriptor != null) {
-                    setOutputFile(fileDescriptor)
-                } else {
-                    setOutputFile(pending.file!!.absolutePath)
+                when {
+                    fileDescriptor != null -> setOutputFile(fileDescriptor)
+                    rawFile != null -> setOutputFile(rawFile.absolutePath)
+                    else -> setOutputFile(pending!!.file!!.absolutePath)
                 }
                 setVideoEncodingBitRate(config.preset.bitrate)
                 setVideoFrameRate(config.fps)
@@ -1403,7 +1494,7 @@ class Camera2Controller(
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 setAudioEncodingBitRate(128_000)
                 setAudioSamplingRate(48_000)
-                setOrientationHint(jpegOrientation())
+                setOrientationHint(orientationHint)
                 setOnErrorListener { _, what, extra ->
                     recorderError = "what=$what extra=$extra"
                     Log.e(TAG, "MediaRecorder error what=$what extra=$extra")
@@ -1492,6 +1583,10 @@ class Camera2Controller(
         mediaRecorder = null
         closeRecordingPfd()
         pendingVideo = null
+        val rawFile = rawVideoFile
+        val postProcess = postProcessRecording
+        rawVideoFile = null
+        postProcessRecording = false
         var uri: Uri? = null
         if (pending != null) {
             uri = if (stoppedCleanly) {
@@ -1506,9 +1601,96 @@ class Camera2Controller(
                 null
             }
         }
-        notifyMain { listener.onRecordingStopped(uri, duration, failureReason) }
+        // Always close the log: leaving it open would keep the gyroscope registered at
+        // SENSOR_DELAY_FASTEST for the rest of the session.
+        val gyroLog = if (postProcess) gyroStabilizer.endRecordingLog() else null
+        val stabilizeJob = if (stoppedCleanly && rawFile != null && gyroLog != null) {
+            buildStabilizeJob(rawFile, duration, gyroLog)
+        } else {
+            null
+        }
+        if (rawFile != null) {
+            if (stabilizeJob == null) {
+                // No post-processing: keep the footage. Either the gyro log was empty or the clip
+                // was never stopped cleanly, and a raw clip in the album beats a lost one.
+                uri = if (stoppedCleanly) {
+                    runCatching {
+                        MediaStoreSaver.saveVideoFile(context, rawFile, pendingDisplayName)
+                    }.onFailure {
+                        Log.e(TAG, "Saving the raw ACTION clip failed", it)
+                        failureReason = "Gagal menyimpan video"
+                    }.getOrNull()
+                } else {
+                    failureReason = failureReason ?: "Rekaman terlalu singkat / dibatalkan"
+                    null
+                }
+                runCatching { rawFile.delete() }
+            }
+        }
+        notifyMain {
+            listener.onRecordingStopped(
+                uri = uri,
+                durationMs = duration,
+                failureReason = failureReason,
+                stabilizationQueued = stabilizeJob != null
+            )
+        }
+        stabilizeJob?.let { job -> notifyMain { listener.onStabilizePending(job) } }
         audioRouter?.resumeMeter()
         createPreviewSession()
+    }
+
+    /**
+     * Packages everything the offline stabiliser needs. Returns null when the gyro log is empty,
+     * in which case the caller keeps the raw clip instead of running a pass that cannot do anything.
+     */
+    private fun buildStabilizeJob(
+        rawFile: File,
+        durationMs: Long,
+        log: GyroLog
+    ): StabilizeJob? {
+        val caps = capabilities
+        val config = recordingConfig
+        if (caps == null || config == null || log.isEmpty) {
+            Log.w(TAG, "No gyro samples for the ACTION clip (samples=${log.size}); keeping raw")
+            return null
+        }
+        val frontFacing = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+        // Same rotation the live encoder used, so the warp lands on the same picture.
+        val rotation = PreviewGeometry.rotationDegrees(
+            sensorOrientation = caps.sensorOrientation,
+            displayRotationDegrees = displayRotationDegrees(),
+            frontFacing = frontFacing
+        )
+        val uprightAspect = PreviewGeometry.rotatedAspect(
+            inputWidth = config.size.width,
+            inputHeight = config.size.height,
+            rotationDegrees = rotation
+        )
+        val fov = PreviewGeometry.tanHalfFov(uprightAspect)
+        return StabilizeJob(
+            rawFile = rawFile,
+            gyroLog = log,
+            orientationHint = recordingOrientationHint,
+            quadRotationDegrees = PreviewGeometry.encoderQuadRotation(rotation),
+            tanHalfFovX = fov[0],
+            tanHalfFovY = fov[1],
+            frontFacing = frontFacing,
+            displayName = pendingDisplayName.ifEmpty {
+                MediaStoreSaver.newDisplayName("ProCamVideo")
+            },
+            durationMs = durationMs
+        )
+    }
+
+    /**
+     * Anchors the gyro log to the clock reading the muxer will rebase the clip's timestamps onto.
+     * Called right after `MediaRecorder.start()` so the first frame's presentation time maps to the
+     * first logged sample.
+     */
+    private fun startGyroLogIfNeeded() {
+        if (!postProcessRecording) return
+        gyroStabilizer.beginRecordingLog(SystemClock.elapsedRealtimeNanos())
     }
 
     private fun failRecording(message: String, fallbackToStandard: Boolean = false) {
@@ -1529,6 +1711,10 @@ class Camera2Controller(
         closeRecordingPfd()
         pendingVideo?.let { MediaStoreSaver.discardVideo(context, it) }
         pendingVideo = null
+        rawVideoFile?.let { runCatching { it.delete() } }
+        rawVideoFile = null
+        if (postProcessRecording) gyroStabilizer.endRecordingLog()
+        postProcessRecording = false
         recording = false
         audioRouter?.resumeMeter()
         if (fallbackToStandard) {
@@ -1628,11 +1814,12 @@ class Camera2Controller(
      * not. Either way the software gyro-EIS warp in `CameraGlRenderer` stays the second layer, but
      * softened by `StabilizerAssist` so the two do not fight.
      *
-     * [StabilizationMode.ACTION] is the exception: it runs *pure* software gyro-EIS, so every
-     * hardware stabiliser is switched off. OIS moves the optical path underneath the quaternion
-     * integration, which makes the gyro-measured motion and the pixels disagree — the software
-     * correction then fights the lens instead of the shake. High-speed constrained sessions reject
-     * these keys entirely.
+     * [StabilizationMode.ACTION] takes the opposite route: the frames it records must stay *raw*, so
+     * lens OIS is kept **on** (it removes the high-frequency shake and the motion blur of an indoor
+     * shutter, and the offline pass only has to correct what is left) while the HAL video
+     * stabiliser stays **off** — its crop-and-shift would move the very pixels the post-processor
+     * is about to warp, and the gyro log could not predict it. High-speed constrained sessions
+     * reject these keys entirely.
      */
     private fun applyStabilization(
         builder: CaptureRequest.Builder,
@@ -1640,11 +1827,8 @@ class Camera2Controller(
         highSpeed: Boolean
     ) {
         if (highSpeed) return
-        val pureSoftware = stabilization.usesPureSoftwareEis
-        val software = stabilization.usesGyroEis
-        val previewStab = software && !pureSoftware && caps.supportsPreviewStabilization
+        val previewStab = stabilization.usesRealtimeGyroEis && caps.supportsPreviewStabilization
         val oisOn = stabilization != StabilizationMode.OFF &&
-            !pureSoftware &&
             caps.supportsOpticalStabilization &&
             !previewStab
         if (caps.hasOpticalStabilizationKey) {
@@ -1659,9 +1843,11 @@ class Camera2Controller(
         }
         if (caps.hasVideoStabilizationKey) {
             val mode = when {
-                pureSoftware -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                stabilization.usesPostProcessStabilization ->
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 previewStab -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                software && caps.supportsVideoStabilization && !oisOn ->
+                stabilization.usesRealtimeGyroEis &&
+                    caps.supportsVideoStabilization && !oisOn ->
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             }

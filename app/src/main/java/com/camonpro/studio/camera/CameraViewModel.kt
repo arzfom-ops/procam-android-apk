@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import android.util.Size
 import android.view.SurfaceView
 import android.view.TextureView
@@ -76,6 +77,10 @@ data class CameraUiState(
     val mirrorPreview: Boolean = false,
     /** HAL preview stabilization (API 33+) is available for the active lens. */
     val previewStabilizationAvailable: Boolean = false,
+    /** Clips currently being stabilised in the background (`ACTION` mode). */
+    val stabilizeJobs: Int = 0,
+    /** Progress of the clip being stabilised, 0..1. */
+    val stabilizeProgress: Float = 0f,
     /** Newest photo/video in DCIM/CamonProStudio; null while the album is empty. */
     val latestCaptureUri: Uri? = null,
     val latestCaptureMime: String = "image/jpeg",
@@ -95,6 +100,10 @@ data class CameraUiState(
 
     val zoomAvailable: Boolean
         get() = maxZoom > minZoom || ultrawideZoom != null
+
+    /** A recorded clip is still being stabilised; the camera itself is already usable again. */
+    val stabilizing: Boolean
+        get() = stabilizeJobs > 0
 
     /**
      * Quick-zoom chips for the current lens: the ultrawide floor (a hidden camera id when the OEM
@@ -209,18 +218,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        override fun onRecordingStopped(uri: Uri?, durationMs: Long, failureReason: String?) {
+        override fun onRecordingStopped(
+            uri: Uri?,
+            durationMs: Long,
+            failureReason: String?,
+            stabilizationQueued: Boolean
+        ) {
             timerJob?.cancel()
             timerJob = null
             _state.update { it.copy(isRecording = false, recordingElapsedMs = 0L) }
-            if (uri != null) rememberCapture(uri, "video/mp4", isVideo = true)
-            showNotice(
-                if (uri != null) {
-                    "Video ${formatDuration(durationMs)} tersimpan di Galeri"
-                } else {
-                    failureReason ?: "Rekaman terlalu singkat / dibatalkan"
+            when {
+                uri != null -> {
+                    rememberCapture(uri, "video/mp4", isVideo = true)
+                    showNotice("Video ${formatDuration(durationMs)} tersimpan di Galeri")
                 }
-            )
+                stabilizationQueued -> showNotice(
+                    "Rekaman ${formatDuration(durationMs)} selesai — menstabilkan video…"
+                )
+                else -> showNotice(failureReason ?: "Rekaman terlalu singkat / dibatalkan")
+            }
+        }
+
+        /**
+         * Kicks off the offline stabiliser for a finished `ACTION` clip. The work runs on a
+         * background dispatcher, so the camera is usable again the moment the shutter was tapped;
+         * the progress pill and the gallery ring read [CameraUiState.stabilizeProgress].
+         */
+        override fun onStabilizePending(job: StabilizeJob) {
+            _state.update {
+                it.copy(stabilizeJobs = it.stabilizeJobs + 1, stabilizeProgress = 0f)
+            }
+            viewModelScope.launch { stabilize(job) }
         }
 
         override fun onAudioLevel(level: Float, db: Float) {
@@ -332,6 +360,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             loadThumbnail(capture.uri)
+        }
+    }
+
+    /**
+     * Runs the offline stabiliser and publishes the result.
+     *
+     * The raw clip is handed over by [Camera2Controller] and owned here: the post-processor deletes
+     * it once the stabilised copy is in the album, and this method saves it as-is when anything
+     * fails, so a failed pass never costs the user footage.
+     */
+    private suspend fun stabilize(job: StabilizeJob) {
+        val context = getApplication<Application>()
+        val outcome = withContext(Dispatchers.Default) {
+            runCatching {
+                VideoStabilizePostProcessor(context).process(job) { fraction ->
+                    _state.update { it.copy(stabilizeProgress = fraction) }
+                }
+            }
+        }
+        val uri = outcome.getOrElse { cause ->
+            Log.e(TAG, "Stabilisation failed, keeping the raw clip", cause)
+            withContext(Dispatchers.IO) {
+                runCatching { MediaStoreSaver.saveVideoFile(context, job.rawFile, job.displayName) }
+                    .onFailure { Log.e(TAG, "Raw clip fallback failed", it) }
+                    .getOrNull()
+            }
+        }
+        if (uri == null) runCatching { job.rawFile.delete() }
+        _state.update {
+            it.copy(
+                stabilizeJobs = (it.stabilizeJobs - 1).coerceAtLeast(0),
+                stabilizeProgress = if (it.stabilizeJobs <= 1) 0f else it.stabilizeProgress
+            )
+        }
+        if (uri != null) {
+            rememberCapture(uri, "video/mp4", isVideo = true)
+            showNotice(
+                if (outcome.isSuccess) {
+                    "Video ACTION ${formatDuration(job.durationMs)} stabil siap di Galeri"
+                } else {
+                    "Stabilisasi gagal — video asli tetap disimpan"
+                }
+            )
+        } else {
+            showNotice("Gagal menyimpan video")
         }
     }
 
@@ -500,6 +573,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private companion object {
+        const val TAG = "CamonProVm"
+
         const val TIMER_INTERVAL_MS = 100L
         const val NOTICE_DURATION_MS = 3500L
 

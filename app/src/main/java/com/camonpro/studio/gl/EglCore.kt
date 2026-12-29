@@ -10,21 +10,29 @@ import android.util.Log
 import android.view.Surface
 
 /**
- * Minimal EGL ES 2.0 wrapper with explicit ownership of every object it creates, so the renderer
- * can guarantee a full teardown in `shutdown()`.
+ * Minimal EGL wrapper with explicit ownership of every object it creates, so the renderer can
+ * guarantee a full teardown in `shutdown()`.
  *
  * The context is created with `EGL_RECORDABLE_ANDROID` so the very same context can present to a
- * `SurfaceView` window surface *and* to the `MediaRecorder` input surface — that is what makes the
- * dual output (preview + encoder) possible without copying frames through the CPU.
+ * `SurfaceView` window surface *and* to a `MediaRecorder`/`MediaCodec` input surface — that is what
+ * makes the dual output (preview + encoder) possible without copying frames through the CPU.
+ *
+ * @param clientVersion GLES major version to request. The camera preview uses 2; the offline
+ *   stabiliser asks for 3 and falls back to 2 when the driver has no ES 3.0 config. ES 1.00 shaders
+ *   still compile inside an ES 3.0 context, so one shader source serves both.
  *
  * All methods must be called from the render thread.
  */
-internal class EglCore {
+internal class EglCore(private val clientVersion: Int = 2) {
 
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
     private var config: EGLConfig? = null
     private var configRecordable = false
+
+    /** Version actually granted, which is [clientVersion] unless the driver refused it. */
+    var activeClientVersion: Int = clientVersion
+        private set
 
     val isReady: Boolean
         get() = display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT
@@ -50,10 +58,28 @@ internal class EglCore {
         }
         display = eglDisplay
 
+        // ES 3.0 first when it was asked for, then plain ES 2.0: a driver without a 3.0 config must
+        // degrade instead of failing the whole pipeline.
+        val versions = if (clientVersion >= 3) intArrayOf(3, 2) else intArrayOf(2)
+        for (version in versions) {
+            if (createConfigAndContext(version)) {
+                activeClientVersion = version
+                return true
+            }
+        }
+        Log.e(TAG, "eglCreateContext failed for ES ${versions.joinToString()}")
+        return false
+    }
+
+    private fun createConfigAndContext(version: Int): Boolean {
         var eglConfig: EGLConfig? = null
         var recordable = false
         for ((wantRecordable, wantPbuffer) in CONFIG_ATTEMPTS) {
-            val candidate = chooseConfig(recordable = wantRecordable, pbuffer = wantPbuffer)
+            val candidate = chooseConfig(
+                recordable = wantRecordable,
+                pbuffer = wantPbuffer,
+                version = version
+            )
             if (candidate != null) {
                 eglConfig = candidate
                 recordable = wantRecordable
@@ -61,15 +87,11 @@ internal class EglCore {
             }
         }
         if (eglConfig == null) {
-            Log.e(TAG, "no usable ES2 config")
+            Log.w(TAG, "no usable ES$version config")
             return false
         }
-        config = eglConfig
-        configRecordable = recordable
-        Log.i(TAG, "EGL config selected (recordable=$recordable)")
-
         val contextAttributes = intArrayOf(
-            EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL14.EGL_CONTEXT_CLIENT_VERSION, version,
             EGL14.EGL_NONE
         )
         val eglContext = EGL14.eglCreateContext(
@@ -79,11 +101,11 @@ internal class EglCore {
             contextAttributes,
             0
         )
-        if (eglContext == EGL14.EGL_NO_CONTEXT) {
-            Log.e(TAG, "eglCreateContext failed")
-            return false
-        }
+        if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+        config = eglConfig
+        configRecordable = recordable
         context = eglContext
+        Log.i(TAG, "EGL config selected (ES$version recordable=$recordable)")
         return true
     }
 
@@ -92,19 +114,20 @@ internal class EglCore {
      * input surface; the pbuffer flag keeps the context current while no preview is attached.
      * Both are optional, hence the four attempts in [initialize].
      */
-    private fun chooseConfig(recordable: Boolean, pbuffer: Boolean): EGLConfig? {
+    private fun chooseConfig(recordable: Boolean, pbuffer: Boolean, version: Int): EGLConfig? {
         if (display == EGL14.EGL_NO_DISPLAY) return null
         val surfaceType = if (pbuffer) {
             EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT
         } else {
             EGL14.EGL_WINDOW_BIT
         }
+        val renderable = if (version >= 3) EGL_OPENGL_ES3_BIT else EGL14.EGL_OPENGL_ES2_BIT
         val attributes = if (recordable) {
             intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, renderable,
                 EGL_RECORDABLE_ANDROID, 1,
                 EGL14.EGL_SURFACE_TYPE, surfaceType,
                 EGL14.EGL_NONE
@@ -114,7 +137,7 @@ internal class EglCore {
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, renderable,
                 EGL14.EGL_SURFACE_TYPE, surfaceType,
                 EGL14.EGL_NONE
             )
@@ -203,6 +226,9 @@ internal class EglCore {
     private companion object {
         const val TAG = "CamonProGl"
         const val EGL_RECORDABLE_ANDROID = 0x3142
+
+        /** `EGL_OPENGL_ES3_BIT_KHR`; the ES3 config bit is not exposed by `EGL14`. */
+        const val EGL_OPENGL_ES3_BIT = 0x40
 
         /**
          * `EGL_RECORDABLE_ANDROID` first: the config must be accepted by the video encoder, and

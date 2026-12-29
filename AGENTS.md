@@ -17,7 +17,9 @@ OIS/HW-aware gyro profile, deadzone + pan-follow shaping, close-then-configure s
 the definitive selfie mirror (off by default, user toggle) and the gallery thumbnail button (done).
 Phase 7 = RockSteady-inspired 3D quaternion gyro-EIS with timestamp-synced orientation history
 (done) plus the 4K-clean work: shadow denoise, ISP NR/EDGE FAST, flexible AE fps and HEVC 4K/2K.
-Next in the PRD: GPU-graded JPEG/RAW capture.
+Phase 8 = FOV-based `0.6x` ultrawide label + ultrawide shader enhancement, and `ACTION` rebuilt as a
+post-processing stabiliser (raw OIS recording + gyro log → zero-phase quaternion warp through a
+zero-copy MediaCodec/OpenGL pipeline). Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -31,7 +33,9 @@ Next in the PRD: GPU-graded JPEG/RAW capture.
 export ANDROID_HOME=/path/to/android-sdk   # needs platforms;android-36 + build-tools;36.0.0
 ./gradlew --console=plain assembleDebug    # APK: app/build/outputs/apk/debug/app-debug.apk
 ./gradlew --console=plain testDebugUnitTest  # JVM tests: gl/PreviewGeometry, gl/EncoderClock,
-                                            # gl/ColorProfile, camera/DeviceOrientation
+                                            # gl/ColorProfile, camera/DeviceOrientation,
+                                            # camera/QuaternionMath, camera/GyroPostProcessor,
+                                            # camera/StabilizerTuning, camera/CameraCapabilitiesFov
 ```
 CI (`.github/workflows/build-apk.yml`) runs the same command on push to `main` and uploads the
 artifact `procam-debug-apk`.
@@ -119,6 +123,9 @@ artifact `procam-debug-apk`.
   highlights. Tune profiles knowing it also flattens shadows.
 - Photos (JPEG) are still captured straight from the ImageReader without the shader — GPU-graded
   stills are a follow-up, do not assume `colorProfile` affects `takePhoto()`.
+- `PreviewGeometry.tanHalfFov(rotatedAspect)` is the single source of the FOV tangents (long side
+  `DEFAULT_TAN_HALF_LONG_SIDE = 0.637f`, short side from the aspect); the live renderer and the
+  offline pass both call it so their homographies describe the same lens.
 - Orientation (Phase 3.5): `PreviewGeometry.rotationDegrees()` is the single source of truth —
   back = `sensor - display`, front = `sensor + display` (mirror applied afterwards in screen
   space).
@@ -241,10 +248,9 @@ artifact `procam-debug-apk`.
   (it may switch lens); `setZoom()`/`zoomBy()` only ever move the active lens, so a pinch can never
   trigger camera open/close churn. `onZoomChanged()` reports the effective ratio because the
   ultrawide's own ratio is 1x while its label is `0.6x`.
-- `ACTION` stabilization (Phase 4/7) is `StabilizationMode.usesGyroEis` together with `SMOOTH+`; use
-  that flag, not `== SMOOTH`, for anything that gates the software layer (gyro registration, the
-  GL requirement notice, the fast-shutter hint). `usesPureSoftwareEis` is the narrower flag for
-  "hardware stabilisation off, software owns everything" (ACTION only).
+- `ACTION` (Phase 8) is **not** a live warp any more: `usesRealtimeGyroEis` is `SMOOTH+` only,
+  `usesPostProcessStabilization` is `ACTION`, and `usesGyroEis` is either (it still gates the
+  fast-shutter hint and the gyro registration). Do not resurrect `usesPureSoftwareEis`.
   `StabilizerTuning.forMode()` is pushed into `GyroStabilizer.setTuning()` from
   `updateGyroState()` and read back by the renderer, so the crop slack (1.12f vs 1.26f) has exactly
   one source of truth.
@@ -264,6 +270,46 @@ artifact `procam-debug-apk`.
   `uTexelX`/`uTexelY` are one texel run through `uTexMatrix`). The denoise runs before the shadow
   lift/tone map; profiles that lift shadows (RICH/HDR/PURA 80) keep `denoise >= 0.5` and their lift
   was dialled back so 8-bit grain is not amplified.
+
+## Ultrawide label + enhancement (Phase 8)
+- The `0.6x` chip label comes from the **fields of view**, not the focal lengths:
+  `CameraCapabilities.horizontalFovRadians(focal, sensorWidth)` = `2·atan(w / 2f)` and
+  `zoomLabelFromFov(main, ultra)` = `tan(main/2) / tan(ultra/2)`, rounded to one decimal and
+  clamped to `0.5–0.7` only when the candidate is clearly wider (`ULTRAWIDE_FOV_RATIO = 0.9`,
+  otherwise `1f`). `focalMain / focalUltra` mislabelled the CM7 ultrawide as `0.9x` because its
+  sensor is much smaller. `probeUltrawideLens()` picks the *widest* FOV, not the shortest focal.
+- `CameraCapabilitiesFovTest` locks the math; it is pure Kotlin, no `CameraCharacteristics` needed.
+- `uIsUltrawide` (float, `ColorShaders`) switches three things at once for the hidden ultrawide:
+  a 4-tap contrast-adaptive sharpen, a +50 % shadow denoise that reaches to luma 0.50, and +6 %
+  micro-contrast / +4 % saturation. `CameraGlRenderer.setUltrawideEnhance` is fed by
+  `Camera2Controller.applyLensEnhancement()` on every lens change — never recompile the shader.
+
+## ACTION post-processing stabiliser (Phase 8)
+- Recording: `Camera2Controller.beginRecording()` writes an `ACTION` clip to
+  `MediaStoreSaver.createTempVideoFile(context)` (cache dir) instead of a MediaStore entry, keeps
+  **OIS on** and `CONTROL_VIDEO_STABILIZATION_MODE_OFF`, and calls
+  `gyroStabilizer.beginRecordingLog(SystemClock.elapsedRealtimeNanos())` right after
+  `MediaRecorder.start()`. That reading is the anchor that maps clip PTS onto `CLOCK_MONOTONIC`.
+- `stopRecordingInternal()` always calls `endRecordingLog()` when the clip was an ACTION one (else
+  the gyro stays registered at `SENSOR_DELAY_FASTEST`), builds a `StabilizeJob` and hands it to
+  `listener.onStabilizePending(job)`. Empty log / unclean stop → the raw file is saved into the
+  album instead, so footage is never lost. `failRecording()` deletes the scratch file.
+- `GyroLogBuilder` (in `GyroPostProcessor.kt`) is the sensor-thread buffer; `GyroStabilizer`
+  registers the gyroscope even when the live warp is disabled (`beginRecordingLog` → `registerLocked`
+  when `!enabled`), and `onGyroscope` appends to the log before the `recordOnly` early return.
+- `GyroPostProcessor` is Android-free and fully unit tested (`GyroPostProcessorTest`): axis-angle
+  integration, `smoothZeroPhase` (forward + backward SLERP low-pass with `3·σ` endpoint padding —
+  without the padding the first/last ~0.5 s is pulled ~9° toward the clip average), `q_smooth ⊗ q_raw*`,
+  `adaptiveCropZoom` (15–26 %) and the `maxCorrectionRadians` clamp on every frame.
+- `VideoStabilizePostProcessor` is the hardware pipeline: decoder → OES `SurfaceTexture` → warp →
+  encoder input surface → `MediaMuxer`, audio copied sample-by-sample from a second extractor. It
+  must run on a `HandlerThread` (the frame-available callback needs a Looper), sets
+  `KEY_OPERATING_RATE`/`KEY_PRIORITY = 0` with retries and never fails a clip over a rejected hint.
+  The muxer gets the same `setOrientationHint()` the recorder used, and the homography is turned by
+  `PreviewGeometry.encoderQuadRotation()` because the stored frame is the surface layout, not upright.
+- `CameraViewModel.stabilize()` runs the pass on `Dispatchers.Default`, publishes
+  `stabilizeJobs`/`stabilizeProgress` (UI: `Menstabilkan NN%` pill + gallery ring) and falls back to
+  `MediaStoreSaver.saveVideoFile(context, rawFile, name)` when the pass throws.
 
 ## RockSteady 3D gyro-EIS (Phase 7)
 - `QuaternionMath` is the whole stabilisation core and is Android-free: exact axis-angle

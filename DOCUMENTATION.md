@@ -132,8 +132,9 @@ mengangkat black level.
   lalu dibandingkan dengan target yang dihaluskan SLERP adaptif. Koreksi
   `q_corr = q_smooth ⊗ q_raw*` diubah menjadi homografi perspektif `K·R·K⁻¹` yang diskalakan field of
   view, diputar ke frame kamera depan bila perlu, dan dibatasi ke slack crop
-  (`StabilizerTuning.cropZoom`: 1.12f untuk `SMOOTH+`, 1.26f untuk `ACTION` — lihat 3f/3i). Berlaku
-  untuk kamera belakang **dan** depan, preview maupun encoder.
+  (`StabilizerTuning.cropZoom`, 1.12f untuk `SMOOTH+` — lihat 3f/3i). Berlaku untuk kamera belakang
+  **dan** depan, preview maupun encoder. Lapis ini hanya berjalan untuk `SMOOTH+`; `ACTION` memakai
+  jalur pasca-rekam (lihat 3i).
 * Fast shutter hint: saat `SMOOTH+`/`ACTION` + `AUTO`, `Camera2Controller` membaca
   `SENSOR_EXPOSURE_TIME`/`SENSOR_SENSITIVITY` dari `TotalCaptureResult`. Jika shutter lebih lambat
   dari `1/(2·fps)` dan ISO masih punya headroom, exposure dikunci sementara pada shutter cepat
@@ -142,7 +143,7 @@ mengangkat black level.
 
 **UI.** `CameraScreen` menampilkan chip profil warna (`NATURAL`/`RICH`/`CINEMA`/`HDR`/`WARM`/`LOG`) dan toggle
 `OFF`/`OIS`/`SMOOTH+`/`ACTION` di atas bar kontrol (baris chip bisa di-scroll), plus badge
-`GL · <profil> · OIS+EIS` (`+EIS 26%` untuk `ACTION`) yang berubah jadi `GL OFF · surface langsung`
+`GL · <profil> · OIS+EIS` (`OIS+EIS POST` untuk `ACTION`) yang berubah jadi `GL OFF · surface langsung`
 saat fallback. Grid 3x3, horizon level, audio meter, dan panel PRO
 tidak berubah; horizon overlay memakai registrasi rotation-vector sendiri sehingga tidak bentrok
 dengan `GyroStabilizer`.
@@ -264,20 +265,18 @@ mencapai di bawah 1x, lalu `1x`/`2x`/`5x` yang difilter `<= maxZoomRatio`, denga
 `1.0x`/`2.4x` yang ikut berubah saat pinch. Fase 5 menambahkan sumber kedua untuk `0.6x`: lensa
 ultrawide di camera id tersembunyi (lihat 3g).
 
-**3. Mode `ACTION` (RockSteady-style, Fase 7).** `StabilizationMode.ACTION` kini **murni software**:
-`Camera2Controller.applyStabilization()` mematikan OIS *dan* video/preview stabilization supaya jalur
-optik sensor sama persis dengan yang diintegrasikan gyro (lihat 3i):
+**3. Mode `ACTION` (post-processing, Fase 8).** Sejak Fase 8 `StabilizationMode.ACTION` **bukan**
+lagi warp real-time: kamera merekam frame mentah yang sudah distabilkan OIS ke file sementara
+sambil mencatat gyro, lalu `VideoStabilizePostProcessor` mewarp klip yang sudah selesai dengan
+trajektori kuaternion dua arah (lihat 3i). Yang tetap berlaku dari Fase 4–7:
 
-* `StabilizerTuning.ACTION` memakai crop digital 26% (`cropZoom = 1.26f`, vs 1.12f di `SMOOTH+`),
-  `smoothTau` 0.12 s untuk SLERP yang lebih kuat meredam jolt langkah kaki, dan horizon lock 0.8;
-* `GyroStabilizer.setTuning()` dipanggil dari `updateGyroState()`; pada mode ini rotation vector
-  ikut diregistrasi (bersama gyroscope) untuk horizon lock kuaternion;
-* `QuaternionMath.clampAngle()` + `QuaternionMath.maxCorrectionRadians()` membatasi sudut koreksi ke
-  slack crop sebelum homografi disusun, sehingga tepi hitam tidak pernah muncul di preview maupun
-  rekaman;
+* `StabilizerTuning.ACTION` (`cropZoom = 1.26f`) adalah profil yang dipakai untuk menyetel batas
+  crop adaptif `GyroPostProcessor` (15–26%), jadi slack maksimumnya tetap satu sumber kebenaran;
 * `Camera2Controller.targetFpsRange()` mengunci `CONTROL_AE_TARGET_FPS_RANGE` ke range tetap
   tertinggi (`steadyFpsRange()`, `[30,30]` di CM7) agar AE tidak menurunkan shutter dan menimbulkan
-  motion blur saat bergerak. Fast-shutter hint juga aktif untuk mode ini.
+  motion blur saat bergerak. Fast-shutter hint juga aktif untuk mode ini;
+* `applyStabilization()` pada mode ini justru menyalakan **OIS** (frame mentah harus tajam) dan
+  mematikan `CONTROL_VIDEO_STABILIZATION_MODE` — crop-and-shift HAL tidak bisa diprediksi gyro.
 
 ## 3g. Fase 5 — Orientasi Fisik, Lensa Ultrawide Tersembunyi & Profil Leica
 
@@ -437,11 +436,10 @@ diindeks `SensorEvent.timestamp`. `GyroStabilizer`:
 end-to-end di `QuaternionMathTest` (warp ter-clamp selalu menutup viewport, warp tanpa clamp
 membuka tepi hitam).
 
-**3. ACTION tanpa OIS.** OIS menggeser jalur optik di bawah integrasi kuaternion, sehingga gerakan
-yang diukur gyro dan piksel tidak lagi sepakat. `StabilizationMode.usesPureSoftwareEis` membuat
-`applyStabilization()` memaksa `LENS_OPTICAL_STABILIZATION_MODE_OFF` dan
-`CONTROL_VIDEO_STABILIZATION_MODE_OFF`, dan `updateGyroState()` memakai `StabilizerAssist.NONE`
-sehingga koreksi software berjalan penuh. OIS tetap aktif di `OIS` dan `SMOOTH+`.
+**3. ACTION memakai OIS, bukan software real-time.** Sejak Fase 8 `ACTION` merekam frame mentah
+dengan `LENS_OPTICAL_STABILIZATION_MODE_ON` dan `CONTROL_VIDEO_STABILIZATION_MODE_OFF`, lalu
+mewarp klipnya setelah rekaman selesai (lihat 3j). Warp real-time hanya berjalan untuk `SMOOTH+`
+(`StabilizationMode.usesRealtimeGyroEis`).
 
 **4. Denoise shadow di shader.** `ColorShaders` menambahkan bilateral 3x3 berbobot luma (8 tap,
 spasial 1,0 di cross dan 0,7 di diagonal, bobot nol saat selisih luma > ~0,125) yang hanya bekerja
@@ -455,11 +453,69 @@ shadowDepth 0,010, tone map 0,34) tidak lagi mengangkat bayangan hingga noise 8-
 `EDGE_MODE_FAST` (fallback HQ/MINIMAL/OFF sesuai capability), sementara foto tetap memakai HQ di
 `applyStillQuality()`. `CameraCapabilities.flexibleFpsRange()` memilih range fleksibel
 (`[15,30]`/`[5,30]`) di mode non-ACTION agar AE bisa memperpanjang eksposur alih-alih menaikkan ISO;
-ACTION tetap `[30,30]`.
+ACTION tetap `[30,30]` karena frame mentahnya harus bebas motion blur.
 
 **6. HEVC 4K/2K.** Preset `4k30` memakai HEVC 48 Mbps dan `2k30` HEVC 26 Mbps
 (`CameraPresets`), dengan fallback otomatis ke H.264 di `prepareRecorder()` bila encoder menolak
 setup HEVC. 1080p tetap H.264 agar kompatibel.
+
+## 3j. Fase 8 — Label FOV Ultrawide, Enhancement 0.6x & Stabilisasi Post-Processing
+
+**1. Label zoom dari field of view.** `CameraCapabilities` menyimpan `sensorPhysicalWidth`
+(`SENSOR_INFO_PHYSICAL_SIZE`) dan `horizontalFov = 2·atan(sensorWidth / (2·focal))`. Lensa
+ultrawide tersembunyi dipilih dari FOV terlebar (bukan focal terpendek), dan label chip dihitung
+`tan(mainFov/2) / tan(ultraFov/2)` — rasio tangen adalah perbesaran linier antara dua kerucut,
+sedangkan `focalMain / focalUltra` hanya benar bila kedua sensor sama besar. Kasus CM7: rasio focal
+2,2x (dulu di-clamp jadi `0.9x`), rasio tangen `0.6x`. Label dibulatkan ke satu desimal, di-clamp
+`0.5x`–`0.7x` hanya bila kandidat memang jelas lebih lebar (`ULTRAWIDE_FOV_RATIO = 0.9`), dan
+kandidat yang tidak lebih lebar menghasilkan `1f` sehingga chip `0.9x` tidak pernah muncul.
+`CameraCapabilitiesFovTest` mengunci semuanya.
+
+**2. Enhancement ultrawide di shader.** `CameraGlRenderer.setUltrawideEnhance(true)` dipanggil
+`Camera2Controller.applyLensEnhancement()` setiap kali lensa aktif berubah, dan uniform
+`uIsUltrawide` di `ColorShaders` menyalakan tiga hal sekaligus (tanpa recompile shader):
+
+* **CAS** empat tap (utara/selatan/timur/barat) dengan amplitudo mengikuti rentang kontras lokal dan
+  headroom hitam/putih, jadi tepi kembali tajam tanpa halo putih;
+* denoise shadow +50% (`ULTRAWIDE_DENOISE_GAIN`) yang bertahan sampai luma 0,50 (vs 0,38) karena
+  piksel sensor kecil lebih berisik;
+* micro-contrast +6% dan saturasi +4% agar feed `0.6x` tidak terlihat flat di samping `1x`.
+
+**3. Rekaman mentah + log gyro (mode `ACTION`).** `Camera2Controller.beginRecording()` menulis klip
+`ACTION` ke file sementara (`MediaStoreSaver.createTempVideoFile`) alih-alih langsung ke MediaStore,
+menyalakan OIS dan mematikan video stabilization, lalu setelah `MediaRecorder.start()`
+memanggil `GyroStabilizer.beginRecordingLog(SystemClock.elapsedRealtimeNanos())`. Timestamp itu
+adalah jangkar yang memetakan PTS klip ke `CLOCK_MONOTONIC` milik `SensorEvent.timestamp`.
+`GyroLogBuilder` menampung sampel `SENSOR_DELAY_FASTEST` (maks 200k ≈ 16 menit) dan menghasilkan
+snapshot immutable `GyroLog`.
+
+**4. Trajektori dua arah (zero-phase).** `GyroPostProcessor` (Kotlin murni, `GyroPostProcessorTest`)
+mengintegrasikan log menjadi trajektori kuaternion, lalu menjalankan SLERP low-pass dua arah
+(`smoothZeroPhase`) — filter maju lalu mundur, sehingga fase saling meniadakan dan pan yang
+disengaja diikuti tanpa lag/rubber-banding. Ujung klip di-pad 3·σ dengan nilai endpoint karena
+filter zero-phase tanpa data masa depan akan menarik awal klip ~9° ke arah rata-rata. Koreksi per
+frame `q_smooth ⊗ q_raw*` dipetakan ke frame kamera (depan: `(w, −x, −y, z)`), di-clamp ke
+`maxCorrectionRadians(cropZoom, tanHalfFov)` dengan **crop adaptif** `adaptiveCropZoom()` (15%–26%,
+`MIN_CROP_ZOOM`/`MAX_CROP_ZOOM`) dari puncak koreksi klip itu sendiri, jadi klip tenang hanya
+kehilangan 15% dan tepi hitam tidak pernah muncul.
+
+**5. Pipeline render nol-salin (hardware).** `VideoStabilizePostProcessor` menjalankan
+`MediaExtractor` → decoder hardware (output ke `SurfaceTexture` OES) → warp OpenGL (homografi per
+frame + crop) → encoder hardware (`createInputSurface`) → `MediaMuxer`, dengan audio disalin
+langsung dari extractor kedua tanpa decode. Decoder dan encoder dikonfigurasi
+`KEY_OPERATING_RATE` (`Short.MAX_VALUE` → 120 → tanpa hint) dan `KEY_PRIORITY = 0` agar MediaTek
+berjalan lebih cepat dari real-time; hint yang ditolak diulang tanpa hint, bukan menggagalkan klip.
+Pekerjaan berjalan di `HandlerThread` sendiri (callback `SurfaceTexture` butuh Looper), muxer
+memakai `setOrientationHint()` yang sama dengan rekaman, dan `EglCore(clientVersion = 3)` turun ke
+ES 2.0 bila driver menolak.
+
+**6. UI non-blocking & fallback.** `CameraViewModel.onStabilizePending()` menjalankan pass di
+`Dispatchers.Default`, mempublikasikan `stabilizeProgress`/`stabilizing`, dan menyimpan hasilnya ke
+MediaStore (`MediaStoreSaver.saveVideoFile`) lalu me-refresh thumbnail galeri. Selama render, UI
+menampilkan pill `Menstabilkan NN%` dan cincin progres di sekitar tombol galeri; kamera tetap bisa
+dipakai. Bila pass gagal, klip mentah OIS disimpan apa adanya, file sementara dihapus, dan
+pengguna diberi tahu — footage tidak pernah hilang. ACTION dilewati pada sesi high-speed dan saat
+gyroscope tidak tersedia (UI memberi notice).
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 

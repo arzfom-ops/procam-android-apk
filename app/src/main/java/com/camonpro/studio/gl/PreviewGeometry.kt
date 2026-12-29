@@ -42,6 +42,23 @@ internal object PreviewGeometry {
     }
 
     /**
+     * Half-angle tangents of the upright picture: the long side keeps [tanHalfLongSide] (the ~65°
+     * lens of the CM7) and the short side follows from the aspect.
+     *
+     * The gyro homography is FOV-scaled, so the renderer and the offline stabiliser must describe
+     * the same lens; keeping the conversion here is what stops the live and the post-processed
+     * correction from disagreeing.
+     */
+    fun tanHalfFov(
+        rotatedAspect: Float,
+        tanHalfLongSide: Float = DEFAULT_TAN_HALF_LONG_SIDE
+    ): FloatArray = if (rotatedAspect >= 1f) {
+        floatArrayOf(tanHalfLongSide, tanHalfLongSide / rotatedAspect)
+    } else {
+        floatArrayOf(tanHalfLongSide * rotatedAspect, tanHalfLongSide)
+    }
+
+    /**
      * Cover-fit scale for a rotated buffer inside a viewport: the shorter axis is filled and the
      * longer one overflows (and is cropped), never stretched or letterboxed.
      */
@@ -265,4 +282,7 @@ internal object PreviewGeometry {
     }
 
     private const val DEFAULT_ASPECT = 16f / 9f
+
+    /** Tangent of half of the ~65° long-side field of view of the CM7 lens. */
+    const val DEFAULT_TAN_HALF_LONG_SIDE = 0.637f
 }
