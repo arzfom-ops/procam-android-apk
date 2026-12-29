@@ -52,6 +52,9 @@ data class CameraUiState(
     val pipeline: PreviewPipeline = PreviewPipeline.GL,
     val oisAvailable: Boolean = false,
     val videoStabilizationAvailable: Boolean = false,
+    val zoom: Float = 1f,
+    val minZoom: Float = 1f,
+    val maxZoom: Float = 1f,
     val notice: String? = null
 ) {
     val isFront: Boolean
@@ -62,6 +65,21 @@ data class CameraUiState(
 
     val proMode: Boolean
         get() = manual.isPro
+
+    val zoomAvailable: Boolean
+        get() = maxZoom > minZoom
+
+    /**
+     * Quick-zoom chips for the current lens: the ultrawide floor only when the sensor really reaches
+     * below 1x, then the classic 1x / 2x / 5x steps filtered to the advertised maximum.
+     */
+    val zoomChips: List<Float>
+        get() {
+            val chips = mutableListOf<Float>()
+            if (minZoom < 1f) chips += minZoom
+            listOf(1f, 2f, 5f).forEach { step -> if (step in minZoom..maxZoom) chips += step }
+            return chips
+        }
 }
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -88,6 +106,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val selected = current.selectedPresetId
                     .takeIf { id -> options.any { it.preset.id == id } }
                     ?: options.first().preset.id
+                // A lens switch reopens the camera at 1x; a preset/aspect change keeps the framing.
+                val lensChanged = current.cameraId != capabilities.cameraId
                 current.copy(
                     ready = true,
                     cameraId = capabilities.cameraId,
@@ -100,7 +120,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     profile = profile,
                     manual = clamped,
                     oisAvailable = capabilities.supportsOpticalStabilization,
-                    videoStabilizationAvailable = capabilities.supportsVideoStabilization
+                    videoStabilizationAvailable = capabilities.supportsVideoStabilization,
+                    minZoom = capabilities.minZoomRatio,
+                    maxZoom = capabilities.maxZoomRatio,
+                    zoom = capabilities.clampZoom(if (lensChanged) 1f else current.zoom)
                 )
             }
         }
@@ -195,6 +218,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun switchCamera() = controller.switchCamera()
+
+    /** Pinch and quick-zoom chips: the ratio is clamped to the sensor's advertised range. */
+    fun setZoom(ratio: Float) {
+        val current = _state.value
+        val clamped = ratio.coerceIn(current.minZoom, current.maxZoom)
+        if (clamped == current.zoom) return
+        _state.update { it.copy(zoom = clamped) }
+        controller.setZoom(clamped)
+    }
+
+    /** Multiplies the current zoom by [factor]; the range clamp happens in [setZoom]. */
+    fun zoomBy(factor: Float) {
+        if (!factor.isFinite() || factor <= 0f) return
+        setZoom(_state.value.zoom * factor)
+    }
 
     fun selectPreset(preset: VideoPreset) {
         controller.setPreset(preset)

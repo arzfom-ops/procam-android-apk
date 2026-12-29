@@ -12,13 +12,18 @@ import kotlin.math.abs
 import kotlin.math.exp
 
 /**
- * Gyro-EIS source of truth (layer 2 of [StabilizationMode.SMOOTH]).
+ * Gyro-EIS source of truth (layer 2 of [StabilizationMode.SMOOTH] and
+ * [StabilizationMode.ACTION]).
  *
  * The gyroscope angular rate is split into a slow component (intentional hand movement) and a fast
  * residual (micro shake) with a first-order low-pass. The residual is integrated into a small,
  * leaky angle so the correction always decays back to centre instead of drifting, then smoothed
- * once more before it reaches the GPU. [readOffset] hands the renderer a rotation plus a pan in
- * normalised device coordinates, which `CameraGlRenderer` applies inside the 12% digital crop.
+ * once more before it reaches the GPU: a first-order low-pass for SMOOTH+, a critically damped
+ * spring for ACTION so footstep jolts are absorbed without the overshoot a plain low-pass leaves
+ * behind while slow pans are still followed. ACTION additionally registers the rotation vector and
+ * feeds a fraction of the measured roll back as horizon lock. [readOffset] hands the renderer a
+ * rotation plus a pan in normalised device coordinates, which `CameraGlRenderer` applies inside the
+ * digital crop of [tuning].
  *
  * Sensor callbacks run on their own `CamonPro-Gyro` thread so neither the UI nor the `CamonPro-Camera`
  * thread ever blocks on sensor delivery, and everything is unregistered in [release]. The horizon
@@ -40,11 +45,13 @@ class GyroStabilizer(context: Context) {
     private val lowPassRate = FloatArray(3)
     private val shakeAngle = FloatArray(3)
     private val smoothShake = FloatArray(3)
+    private val shakeVelocity = FloatArray(3)
 
     private val rotationMatrix = FloatArray(9)
     private val remappedMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
     private var smoothedRollDeg = 0f
+    private var horizonRollDeg = 0f
 
     private var lastTimestampNs = 0L
     private var hasData = false
@@ -54,6 +61,20 @@ class GyroStabilizer(context: Context) {
 
     @Volatile
     private var released = false
+
+    @Volatile
+    private var activeTuning: StabilizerTuning = StabilizerTuning.SMOOTH
+
+    /** Active tuning; `CameraGlRenderer` reads it for the crop slack and the offset clamps. */
+    val tuning: StabilizerTuning
+        get() = activeTuning
+
+    /** Switches between the SMOOTH+ and ACTION profiles; re-registers sensors if needed. */
+    fun setTuning(value: StabilizerTuning) {
+        if (activeTuning == value) return
+        activeTuning = value
+        if (enabled) registerLocked()
+    }
 
     val isAvailable: Boolean
         get() = sensorManager != null && (gyroscope != null || rotationVector != null)
@@ -70,21 +91,41 @@ class GyroStabilizer(context: Context) {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
-    /** Registers the sensor while Smooth+ is active; safe to call repeatedly. */
+    /** Registers the sensors while a gyro-EIS mode is active; safe to call repeatedly. */
     fun setEnabled(value: Boolean) {
         if (released || enabled == value) return
         enabled = value
-        val manager = sensorManager ?: return
         if (value) {
-            synchronized(lock) { resetLocked() }
-            val sensor = gyroscope ?: rotationVector ?: return
-            val period = if (sensor === gyroscope) GYRO_SAMPLING_US else ROTATION_SAMPLING_US
-            runCatching { manager.registerListener(listener, sensor, period, sensorHandler) }
-                .onFailure { Log.w(TAG, "registerListener failed", it) }
+            registerLocked()
         } else {
-            runCatching { manager.unregisterListener(listener) }
+            runCatching { sensorManager?.unregisterListener(listener) }
                 .onFailure { Log.w(TAG, "unregisterListener failed", it) }
             synchronized(lock) { resetLocked() }
+        }
+    }
+
+    /**
+     * (Re)registers the sensor set the active tuning needs: the gyroscope for the shake term, plus
+     * the rotation vector when the profile levels the horizon (ACTION) or when no gyroscope exists.
+     */
+    private fun registerLocked() {
+        val manager = sensorManager ?: return
+        runCatching { manager.unregisterListener(listener) }
+        val sensors = buildList {
+            gyroscope?.let { add(it) }
+            if (rotationVector != null && (gyroscope == null || activeTuning.horizonLock > 0f)) {
+                add(rotationVector)
+            }
+        }
+        synchronized(lock) { resetLocked() }
+        sensors.forEach { sensor ->
+            val period = if (sensor.type == Sensor.TYPE_GYROSCOPE) {
+                GYRO_SAMPLING_US
+            } else {
+                ROTATION_SAMPLING_US
+            }
+            runCatching { manager.registerListener(listener, sensor, period, sensorHandler) }
+                .onFailure { Log.w(TAG, "registerListener failed", it) }
         }
     }
 
@@ -94,15 +135,19 @@ class GyroStabilizer(context: Context) {
      */
     fun readOffset(out: FloatArray): Boolean {
         if (!enabled) return false
+        val profile = activeTuning
         synchronized(lock) {
             if (!hasData) return false
-            val rollDeg = Math.toDegrees(smoothShake[2].toDouble()).toFloat() * ROLL_GAIN
+            val rollDeg = Math.toDegrees(smoothShake[2].toDouble()).toFloat() * profile.rollGain
+            // Horizon lock counter-rotates by the measured roll; it runs opposite to the screen
+            // rotation (see onRotationVector), hence the minus sign.
+            val level = -horizonRollDeg * profile.horizonLock
             // Portrait axes: Z is the roll axis, Y yaws (horizontal pan), X pitches (vertical pan).
-            val panX = -smoothShake[1] * PAN_GAIN
-            val panY = smoothShake[0] * PAN_GAIN
-            out[0] = rollDeg.coerceIn(-MAX_ROLL_DEG, MAX_ROLL_DEG)
-            out[1] = panX.coerceIn(-MAX_PAN, MAX_PAN)
-            out[2] = panY.coerceIn(-MAX_PAN, MAX_PAN)
+            val panX = -smoothShake[1] * profile.panGain
+            val panY = smoothShake[0] * profile.panGain
+            out[0] = (rollDeg + level).coerceIn(-profile.maxRollDeg, profile.maxRollDeg)
+            out[1] = panX.coerceIn(-profile.maxPan, profile.maxPan)
+            out[2] = panY.coerceIn(-profile.maxPan, profile.maxPan)
         }
         return true
     }
@@ -119,19 +164,24 @@ class GyroStabilizer(context: Context) {
 
     private fun onGyroscope(event: SensorEvent) {
         if (released || !enabled) return
+        val profile = activeTuning
         val dt = sampleInterval(event.timestamp)
-        val rateAlpha = 1f - exp(-dt / RATE_TAU)
-        val decay = exp(-dt / RESIDUAL_TAU)
-        val smoothAlpha = 1f - exp(-dt / SMOOTH_TAU)
+        val rateAlpha = 1f - exp(-dt / profile.rateTau)
+        val decay = exp(-dt / profile.residualTau)
+        val smoothAlpha = 1f - exp(-dt / profile.smoothTau)
         synchronized(lock) {
-            updateAxis(0, event.values[0], dt, rateAlpha, decay, smoothAlpha)
-            updateAxis(1, event.values[1], dt, rateAlpha, decay, smoothAlpha)
-            updateAxis(2, event.values[2], dt, rateAlpha, decay, smoothAlpha)
+            updateAxis(0, event.values[0], dt, rateAlpha, decay, smoothAlpha, profile)
+            updateAxis(1, event.values[1], dt, rateAlpha, decay, smoothAlpha, profile)
+            updateAxis(2, event.values[2], dt, rateAlpha, decay, smoothAlpha, profile)
             hasData = true
         }
     }
 
-    /** Roll-only fallback for devices whose gyroscope is unavailable. */
+    /**
+     * Absolute attitude: the fallback roll source on devices without a gyroscope, and the horizon
+     * lock reference for ACTION. The remapped roll runs opposite to the screen-space rotation, which
+     * is why the shake residual is `smoothed - roll` and [readOffset] subtracts the lock term.
+     */
     private fun onRotationVector(event: SensorEvent) {
         if (released || !enabled) return
         SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
@@ -145,7 +195,10 @@ class GyroStabilizer(context: Context) {
         val rollDeg = Math.toDegrees(orientation[2].toDouble()).toFloat()
         synchronized(lock) {
             smoothedRollDeg += (rollDeg - smoothedRollDeg) * ROTATION_FALLBACK_ALPHA
-            smoothShake[2] = Math.toRadians((smoothedRollDeg - rollDeg).toDouble()).toFloat()
+            horizonRollDeg = smoothedRollDeg
+            if (gyroscope == null) {
+                smoothShake[2] = Math.toRadians((smoothedRollDeg - rollDeg).toDouble()).toFloat()
+            }
             hasData = true
         }
     }
@@ -156,12 +209,33 @@ class GyroStabilizer(context: Context) {
         dt: Float,
         rateAlpha: Float,
         decay: Float,
-        smoothAlpha: Float
+        smoothAlpha: Float,
+        profile: StabilizerTuning
     ) {
         lowPassRate[axis] += (rate - lowPassRate[axis]) * rateAlpha
         val shakeRate = rate - lowPassRate[axis]
         shakeAngle[axis] = (shakeAngle[axis] + shakeRate * dt) * decay
-        smoothShake[axis] += (shakeAngle[axis] - smoothShake[axis]) * smoothAlpha
+        if (profile.springHz > 0f) {
+            updateSpring(axis, dt, profile)
+        } else {
+            smoothShake[axis] += (shakeAngle[axis] - smoothShake[axis]) * smoothAlpha
+        }
+    }
+
+    /**
+     * Semi-implicit spring-damper (`ω = 2π·springHz`, `c = 2ζω`): the correction is pulled towards
+     * the current shake angle instead of chasing it exponentially, so a footstep jolt is absorbed
+     * in one overshoot-free swing and a slow pan still tracks. `ω·dt` stays far below 2 at 100 Hz,
+     * which keeps the explicit step stable.
+     */
+    private fun updateSpring(axis: Int, dt: Float, profile: StabilizerTuning) {
+        val omega = 2f * Math.PI.toFloat() * profile.springHz
+        val stiffness = omega * omega
+        val damping = 2f * profile.damping * omega
+        val acceleration =
+            stiffness * (shakeAngle[axis] - smoothShake[axis]) - damping * shakeVelocity[axis]
+        shakeVelocity[axis] += acceleration * dt
+        smoothShake[axis] += shakeVelocity[axis] * dt
     }
 
     private fun sampleInterval(timestampNs: Long): Float {
@@ -177,7 +251,9 @@ class GyroStabilizer(context: Context) {
         lowPassRate.fill(0f)
         shakeAngle.fill(0f)
         smoothShake.fill(0f)
+        shakeVelocity.fill(0f)
         smoothedRollDeg = 0f
+        horizonRollDeg = 0f
         lastTimestampNs = 0L
         hasData = false
     }
@@ -191,13 +267,5 @@ class GyroStabilizer(context: Context) {
 
         const val NOMINAL_DT = 0.01f
         const val MAX_DT = 0.1
-        const val RATE_TAU = 0.12f
-        const val RESIDUAL_TAU = 0.35f
-        const val SMOOTH_TAU = 0.06f
-
-        const val ROLL_GAIN = 0.6f
-        const val PAN_GAIN = 0.35f
-        const val MAX_ROLL_DEG = 2.5f
-        const val MAX_PAN = 0.035f
     }
 }

@@ -5,6 +5,7 @@ import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +50,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,6 +76,7 @@ import com.camonpro.studio.camera.StabilizationMode
 import com.camonpro.studio.camera.formatDuration
 import com.camonpro.studio.gl.ColorProfile
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -82,6 +85,9 @@ private val RecordingRed = Color(0xFFFF3B30)
 private val Scrim = Color.Black.copy(alpha = 0.55f)
 private val PanelBackground = Color(0xF2141417)
 private val Accent = Color(0xFFF5C518)
+
+/** A quick-zoom chip counts as selected when the live ratio is this close to it. */
+private const val ZOOM_CHIP_TOLERANCE = 0.06f
 
 @Composable
 fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
@@ -114,6 +120,13 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
             availableHeight = maxHeight
         )
         PreviewLayer(state = state, viewModel = viewModel, viewfinder = viewfinder)
+        // Pinch-to-zoom sits on top of the preview but below the controls, so the chips and the
+        // shutter still receive their taps.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .zoomGestures(enabled = state.ready, viewModel = viewModel)
+        )
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             GridOverlay(enabled = state.gridEnabled, modifier = viewfinder)
             HorizonLevelOverlay(enabled = state.horizonEnabled, modifier = viewfinder)
@@ -156,6 +169,12 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
                     )
                     Spacer(Modifier.height(10.dp))
                 }
+                ZoomBar(
+                    state = state,
+                    viewModel = viewModel,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                Spacer(Modifier.height(6.dp))
                 ColorEnginePanel(
                     state = state,
                     viewModel = viewModel,
@@ -479,12 +498,85 @@ private fun statusLine(state: CameraUiState): String {
     }
 }
 
+// ---------------------------------------------------------------- zoom
+
+/**
+ * Pinch-to-zoom on the viewfinder. `detectTransformGestures` only consumes the pointer stream once
+ * the touch slop is crossed, so a plain tap still reaches the preview and the buttons above.
+ */
+private fun Modifier.zoomGestures(enabled: Boolean, viewModel: CameraViewModel): Modifier =
+    pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        detectTransformGestures { _, _, zoomChange, _ ->
+            if (zoomChange != 1f) viewModel.zoomBy(zoomChange)
+        }
+    }
+
+/**
+ * Quick-zoom chips above the controls plus the live ratio, which is what the pinch gesture writes
+ * into the view model. `0.6x` only appears when the sensor really advertises an ultrawide floor.
+ */
+@Composable
+private fun ZoomBar(
+    state: CameraUiState,
+    viewModel: CameraViewModel,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "ZOOM",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.75f)
+        )
+        if (!state.zoomAvailable) {
+            Text(
+                text = "1x · lens tetap",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.5f)
+            )
+        }
+        state.zoomChips.forEach { value ->
+            ToggleChip(
+                label = formatZoomChip(value),
+                selected = abs(state.zoom - value) < ZOOM_CHIP_TOLERANCE,
+                enabled = state.ready && state.zoomAvailable,
+                onClick = { viewModel.setZoom(value) }
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = formatZoom(state.zoom),
+            style = MaterialTheme.typography.labelMedium,
+            color = Accent,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+/** `0.6x` / `1x` / `5x` — one decimal only when the ratio needs it. */
+private fun formatZoomChip(ratio: Float): String {
+    val rounded = (ratio * 10f).roundToInt()
+    return if (rounded % 10 == 0) {
+        String.format(Locale.US, "%dx", rounded / 10)
+    } else {
+        String.format(Locale.US, "%.1fx", ratio)
+    }
+}
+
+/** Live readout while pinching, e.g. `1.0x` / `2.4x`. */
+private fun formatZoom(ratio: Float): String = String.format(Locale.US, "%.1fx", ratio)
+
 // ---------------------------------------------------------------- colour engine / stabilisation
 
 /**
- * Colour profile chips plus the OFF / OIS / SMOOTH+ stabilisation toggle. Both work in photo and
- * video mode: the shader grades the preview in both, and the encoder inherits the same look while
- * recording.
+ * Colour profile chips plus the OFF / OIS / SMOOTH+ / ACTION stabilisation toggle. All of them work
+ * in photo and video mode: the shader grades the preview in both, and the encoder inherits the same
+ * look while recording.
  */
 @Composable
 private fun ColorEnginePanel(
@@ -530,19 +622,27 @@ private fun ColorEnginePanel(
                 style = MaterialTheme.typography.labelSmall,
                 color = Color.White.copy(alpha = 0.75f)
             )
-            val hasHwStab = state.oisAvailable || state.videoStabilizationAvailable
-            StabilizationMode.entries.forEach { mode ->
-                val chipEnabled = state.ready && (mode != StabilizationMode.OIS || hasHwStab)
-                // The front lens has no OIS on the CM7; say so instead of offering a dead chip.
-                val label = if (mode == StabilizationMode.OIS && !hasHwStab) "NO-HW" else mode.chipLabel
-                ToggleChip(
-                    label = label,
-                    selected = state.stabilization == mode && chipEnabled,
-                    enabled = chipEnabled,
-                    onClick = { viewModel.selectStabilization(mode) }
-                )
+            // Four modes no longer fit a narrow phone: the chips scroll, the badge stays pinned.
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val hasHwStab = state.oisAvailable || state.videoStabilizationAvailable
+                StabilizationMode.entries.forEach { mode ->
+                    val chipEnabled = state.ready && (mode != StabilizationMode.OIS || hasHwStab)
+                    // The front lens has no OIS on the CM7; say so instead of offering a dead chip.
+                    val label =
+                        if (mode == StabilizationMode.OIS && !hasHwStab) "NO-HW" else mode.chipLabel
+                    ToggleChip(
+                        label = label,
+                        selected = state.stabilization == mode && chipEnabled,
+                        enabled = chipEnabled,
+                        onClick = { viewModel.selectStabilization(mode) }
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
             Text(
                 text = engineBadge(state),
                 style = MaterialTheme.typography.labelSmall,
@@ -562,11 +662,12 @@ private fun engineBadge(state: CameraUiState): String {
         state.videoStabilizationAvailable -> "VSTAB"
         else -> "NO-HW"
     }
-    return if (state.stabilization == StabilizationMode.SMOOTH) {
-        "GL · ${state.colorProfile.chipLabel} · $hardware+EIS"
-    } else {
-        "GL · ${state.colorProfile.chipLabel} · $hardware"
+    val software = when {
+        state.stabilization == StabilizationMode.ACTION -> "+EIS 26%"
+        state.stabilization == StabilizationMode.SMOOTH -> "+EIS"
+        else -> ""
     }
+    return "GL · ${state.colorProfile.chipLabel} · $hardware$software"
 }
 
 // ---------------------------------------------------------------- PRO panel
