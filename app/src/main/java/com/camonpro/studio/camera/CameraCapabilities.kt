@@ -12,16 +12,24 @@ import android.util.Range
 import android.util.Size
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlin.math.atan
 import kotlin.math.roundToInt
+import kotlin.math.tan
 
 /**
  * An ultrawide sensor that is not part of `CameraManager.getCameraIdList()` but still answers
  * `getCameraCharacteristics()`; several MediaTek/TECNO firmwares park it there.
  *
  * @param cameraId id the Camera2 service accepts in `openCamera`.
- * @param zoomLabel approximate ratio against the main back lens (`0.6f` for `0.6x`).
+ * @param zoomLabel ratio against the main back lens, derived from the two horizontal fields of view
+ *   (`0.6f` for `0.6x`). A focal-length ratio alone is wrong as soon as the sensors differ in size.
+ * @param horizontalFovDegrees horizontal field of view of this lens, for logs and diagnostics.
  */
-data class UltrawideLens(val cameraId: String, val zoomLabel: Float)
+data class UltrawideLens(
+    val cameraId: String,
+    val zoomLabel: Float,
+    val horizontalFovDegrees: Float = 0f
+)
 
 /**
  * Snapshot of everything the app is allowed to ask from one camera, read straight from
@@ -160,6 +168,19 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val minFocalLength: Float =
         characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.filter { it > 0f }?.minOrNull() ?: 0f
+
+    /** Physical width of the sensor in mm; 0 when the firmware does not advertise it. */
+    val sensorPhysicalWidth: Float =
+        characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+
+    /**
+     * Horizontal field of view of the widest lens, in radians (`2·atan(sensorWidth / 2·focal)`).
+     *
+     * This — not the focal length — is what tells two lenses apart: a 2.8 mm lens on a 1/3.4"
+     * sensor and a 2.8 mm lens on a 1/2" sensor see very different angles, so comparing focal
+     * lengths alone mislabelled the CM7 ultrawide as `0.9x`. 0 when the sensor hides either value.
+     */
+    val horizontalFov: Float = horizontalFovRadians(minFocalLength, sensorPhysicalWidth)
 
     private val aeCompensationStep: Float =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -504,54 +525,91 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
         /** Ids some OEM firmwares use for a lens that `cameraIdList` does not advertise. */
         val HIDDEN_CAMERA_IDS = listOf("2", "3", "4", "5")
 
-        /** A candidate counts as ultrawide only when it is this much shorter than the main lens. */
-        private const val ULTRAWIDE_FOCAL_RATIO = 0.85f
-
         /** Plausible range for the chip label; anything wider/narrower is a bogus characteristic. */
-        private val ULTRAWIDE_LABEL_RANGE = 0.4f..0.9f
+        private val ULTRAWIDE_LABEL_RANGE = 0.5f..0.7f
+
+        /**
+         * Field-of-view ratio (main / candidate) below which a hidden back lens counts as an
+         * ultrawide. Equal sensor sizes turn this into the old focal-length ratio, but a smaller
+         * sensor now widens the cone instead of hiding it.
+         */
+        private const val ULTRAWIDE_FOV_RATIO = 0.9f
+
+        /**
+         * Horizontal field of view of a lens, in radians: `2 · atan(sensorWidth / (2 · focal))`.
+         *
+         * Both inputs are in mm; the sensor width is the *full* sensor width, which is what
+         * `SENSOR_INFO_PHYSICAL_SIZE` reports. Returns 0 for a missing characteristic so callers
+         * can fall back instead of dividing by zero.
+         */
+        fun horizontalFovRadians(focalLengthMm: Float, sensorWidthMm: Float): Float {
+            if (focalLengthMm <= 0f || sensorWidthMm <= 0f) return 0f
+            return 2f * atan(sensorWidthMm / (2f * focalLengthMm))
+        }
+
+        /**
+         * Zoom label of an ultrawide lens relative to the main one, from the two horizontal fields
+         * of view: `tan(mainFov / 2) / tan(ultrawideFov / 2)`.
+         *
+         * The tangent ratio is the linear magnification between the two cones, i.e. exactly what a
+         * `0.6x` chip means, while `focalMain / focalUltra` only equals it when both sensors are the
+         * same size. The result is rounded to one decimal and clamped to
+         * [ULTRAWIDE_LABEL_RANGE] (`0.5x`–`0.7x`) because the chip is a marketing-grade label, not
+         * a measurement. Returns 1f — "not an ultrawide" — when the candidate is not clearly wider
+         * than the main lens, which keeps a second main-ish lens from producing a `0.9x` chip.
+         */
+        fun zoomLabelFromFov(mainFovRadians: Float, ultrawideFovRadians: Float): Float {
+            if (mainFovRadians <= 0f || ultrawideFovRadians <= 0f) return 1f
+            val mainTan = tan(mainFovRadians / 2f)
+            val ultrawideTan = tan(ultrawideFovRadians / 2f)
+            if (mainTan <= 0f || ultrawideTan <= 0f || ultrawideTan <= mainTan) return 1f
+            val ratio = mainTan / ultrawideTan
+            if (ratio >= ULTRAWIDE_FOV_RATIO) return 1f
+            val clamped = ratio.coerceIn(ULTRAWIDE_LABEL_RANGE.start, ULTRAWIDE_LABEL_RANGE.endInclusive)
+            return (clamped * 10f).roundToInt() / 10f
+        }
 
         /**
          * Looks for an ultrawide sensor behind [HIDDEN_CAMERA_IDS], i.e. an id that
          * `getCameraIdList()` hides but that still answers `getCameraCharacteristics()`.
          *
-         * A candidate has to be back-facing and significantly wider than [mainBackId] (shortest
-         * focal length at most [ULTRAWIDE_FOCAL_RATIO] of the main one). Every probe is wrapped:
-         * an OEM that throws `IllegalArgumentException`, `CameraAccessException` or
-         * `SecurityException` for the hidden ids simply yields `null`, and the UI stays at 1x.
+         * A candidate has to be back-facing and see a clearly wider horizontal field of view than
+         * [mainBackId]; the widest one wins and its label comes from the tangent ratio of the two
+         * cones ([zoomLabelFromFov]). Every probe is wrapped: an OEM that throws
+         * `IllegalArgumentException`, `CameraAccessException` or `SecurityException` for the hidden
+         * ids simply yields `null`, and the UI stays at 1x.
          */
         fun probeUltrawideLens(
             cameraManager: CameraManager,
             mainBackId: String = MAIN_BACK_ID
         ): UltrawideLens? {
-            val mainFocal = runCatching {
-                cameraManager.getCameraCharacteristics(mainBackId)
-                    .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    ?.filter { it > 0f }?.minOrNull()
+            val mainCaps = runCatching {
+                CameraCapabilities(mainBackId, cameraManager.getCameraCharacteristics(mainBackId))
             }.getOrNull() ?: return null
+            val mainFov = mainCaps.horizontalFov
             val advertised = runCatching { cameraManager.cameraIdList.toSet() }
                 .getOrDefault(emptySet())
 
             var widest: UltrawideLens? = null
-            var widestFocal = mainFocal * ULTRAWIDE_FOCAL_RATIO
+            var widestFov = 0f
             HIDDEN_CAMERA_IDS.forEach { id ->
                 if (id in advertised) return@forEach
                 val caps = runCatching {
                     CameraCapabilities(id, cameraManager.getCameraCharacteristics(id))
                 }.getOrNull() ?: return@forEach
                 if (caps.lensFacing != CameraCharacteristics.LENS_FACING_BACK) return@forEach
-                if (caps.minFocalLength <= 0f || caps.minFocalLength >= widestFocal) return@forEach
-                widestFocal = caps.minFocalLength
-                widest = UltrawideLens(id, zoomLabelFor(mainFocal, caps.minFocalLength))
+                val fov = caps.horizontalFov
+                if (fov <= widestFov) return@forEach
+                val label = zoomLabelFromFov(mainFov, fov)
+                if (label >= 1f) return@forEach
+                widestFov = fov
+                widest = UltrawideLens(
+                    cameraId = id,
+                    zoomLabel = label,
+                    horizontalFovDegrees = Math.toDegrees(fov.toDouble()).toFloat()
+                )
             }
             return widest
-        }
-
-        /** Focal-length ratio between the main and the ultrawide lens, rounded to the chip label. */
-        private fun zoomLabelFor(mainFocal: Float, ultrawideFocal: Float): Float {
-            if (ultrawideFocal <= 0f) return 1f
-            val ratio = (mainFocal / ultrawideFocal)
-                .coerceIn(ULTRAWIDE_LABEL_RANGE.start, ULTRAWIDE_LABEL_RANGE.endInclusive)
-            return (ratio * 10f).roundToInt() / 10f
         }
     }
 }

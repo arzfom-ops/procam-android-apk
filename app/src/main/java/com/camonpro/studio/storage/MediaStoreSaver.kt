@@ -76,8 +76,10 @@ object MediaStoreSaver {
         return uri
     }
 
-    fun createPendingVideo(context: Context): PendingVideo {
-        val displayName = newDisplayName("ProCamVideo")
+    fun createPendingVideo(
+        context: Context,
+        displayName: String = newDisplayName("ProCamVideo")
+    ): PendingVideo {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, "$displayName.mp4")
@@ -115,6 +117,40 @@ object MediaStoreSaver {
         val file = pending.file ?: return pending.uri
         MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf("video/mp4"), null)
         return Uri.fromFile(file)
+    }
+
+    /**
+     * Scratch file the `ACTION` recorder writes the raw clip into. The stabilised clip replaces it
+     * in the album, and the fallback path copies it there when post-processing fails, so the raw
+     * file never has to be a visible MediaStore entry that would need deleting.
+     */
+    fun createTempVideoFile(context: Context): File =
+        File.createTempFile("procam-raw-", ".mp4", context.cacheDir)
+
+    /**
+     * Copies a finished clip file into the album and returns its MediaStore uri: the stabilised
+     * result, or the untouched raw recording when the post-processor could not finish.
+     */
+    fun saveVideoFile(
+        context: Context,
+        source: File,
+        displayName: String = newDisplayName("ProCamVideo")
+    ): Uri {
+        val pending = createPendingVideo(context, displayName)
+        try {
+            val target = pending.file
+            if (target != null) {
+                source.copyTo(target, overwrite = true)
+            } else {
+                val output = context.contentResolver.openOutputStream(pending.uri)
+                    ?: throw IOException("Tidak bisa membuka output video")
+                output.use { out -> source.inputStream().use { input -> input.copyTo(out) } }
+            }
+            return finalizeVideo(context, pending)
+        } catch (t: Throwable) {
+            discardVideo(context, pending)
+            throw t
+        }
     }
 
     fun discardVideo(context: Context, pending: PendingVideo) {

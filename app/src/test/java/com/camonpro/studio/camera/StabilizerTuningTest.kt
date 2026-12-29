@@ -6,8 +6,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Locks the RockSteady-style gyro-EIS tuning: ACTION owns the correction with the hardware layer
- * explicitly off, the software gain has to back off when hardware stabilisation is already running,
+ * Locks the gyro-EIS tuning: SMOOTH runs the live warp, ACTION records raw OIS frames for the
+ * offline pass, the software gain has to back off when hardware stabilisation is already running,
  * and a deliberate pan has to fade the correction out instead of being pulled back.
  */
 class StabilizerTuningTest {
@@ -22,12 +22,16 @@ class StabilizerTuningTest {
     }
 
     @Test
-    fun `action is the pure software layer`() {
-        assertTrue(StabilizationMode.ACTION.usesPureSoftwareEis)
-        assertFalse(StabilizationMode.SMOOTH.usesPureSoftwareEis)
-        assertFalse(StabilizationMode.OIS.usesPureSoftwareEis)
+    fun `smooth is live and action is post processed`() {
+        assertTrue(StabilizationMode.SMOOTH.usesRealtimeGyroEis)
+        assertFalse(StabilizationMode.ACTION.usesRealtimeGyroEis)
+        assertTrue(StabilizationMode.ACTION.usesPostProcessStabilization)
+        assertFalse(StabilizationMode.SMOOTH.usesPostProcessStabilization)
+        // Both are gyro layers, which is what keeps the fast-shutter hint alive for either.
         assertTrue(StabilizationMode.ACTION.usesGyroEis)
         assertTrue(StabilizationMode.SMOOTH.usesGyroEis)
+        assertFalse(StabilizationMode.OIS.usesGyroEis)
+        assertFalse(StabilizationMode.OFF.usesGyroEis)
     }
 
     @Test

@@ -4,29 +4,33 @@ package com.camonpro.studio.camera
  * Stabilisation layers exposed in the UI.
  *
  * [OFF] removes every stabilisation request; [OIS] only asks the lens for optical stabilisation;
- * [SMOOTH] is the HyperSmooth-like mode: hardware OIS (when the lens has it) plus the software
- * gyro-EIS warp applied in `CameraGlRenderer`; [ACTION] is the RockSteady-style variant for running
- * and handheld walking — hardware stabilisation is switched **off** so the sensor path matches the
- * gyro 1:1, and the whole correction is carried by the 3D quaternion gyro-EIS with a wider crop,
- * horizon lock and a locked fps range so AE cannot drop to a shutter that blurs motion.
+ * [SMOOTH] is the HyperSmooth-like mode: hardware OIS (when the lens has it) plus the *live* gyro-EIS
+ * warp applied in `CameraGlRenderer`.
+ *
+ * [ACTION] is the offline variant for running and handheld walking. A live stabiliser has to guess
+ * the future from the past, which is exactly what a footstep turns into wobble; so ACTION instead
+ * records **raw, OIS-stabilised** frames (hardware stabilisation on, live warp off, locked fps range
+ * so AE cannot pick a shutter that blurs) together with a high-rate gyro log, and
+ * `VideoStabilizePostProcessor` warps the finished clip with a zero-phase 3D quaternion trajectory.
+ * See `GyroPostProcessor` for why a forward-and-backward pass beats any causal filter.
  */
 enum class StabilizationMode(val label: String, val chipLabel: String) {
     OFF("Stabilisasi off", "OFF"),
     OIS("OIS hardware", "OIS"),
     SMOOTH("Smooth+ (OIS + Gyro-EIS)", "SMOOTH+"),
-    ACTION("Action (Gyro-EIS 3D RockSteady)", "ACTION");
+    ACTION("Action (OIS + Gyro post-stab)", "ACTION");
 
-    /** True when the software gyro-EIS layer runs (with or without the hardware layer). */
-    val usesGyroEis: Boolean
-        get() = this == SMOOTH || this == ACTION
+    /** Live GPU warp in `CameraGlRenderer`; only SMOOTH still runs it. */
+    val usesRealtimeGyroEis: Boolean
+        get() = this == SMOOTH
 
-    /**
-     * True when the software layer owns the whole correction and the hardware stabilisers must stay
-     * off. OIS would move the optical path underneath the gyro integration, so the correction would
-     * be measured against a sensor that is no longer where the gyro says it is.
-     */
-    val usesPureSoftwareEis: Boolean
+    /** Records raw frames plus a gyro log and stabilises the clip after `MediaRecorder.stop()`. */
+    val usesPostProcessStabilization: Boolean
         get() = this == ACTION
+
+    /** Any gyro-based layer, live or offline; gates the fast-shutter hint and the UI hints. */
+    val usesGyroEis: Boolean
+        get() = usesRealtimeGyroEis || usesPostProcessStabilization
 
     companion object {
         fun byName(name: String?): StabilizationMode =
@@ -96,8 +100,8 @@ data class StabilizerTuning(
         /**
          * Wider crop and a longer SLERP time constant so footstep jolts are damped harder, a 0.8
          * horizon lock that keeps the frame level while running, and a later sample so the
-         * correction is still aligned at 26% crop. ACTION runs with hardware stabilisation off, so
-         * the profile is never softened by [StabilizerAssist.OIS].
+         * correction is still aligned at 26% crop. It is the profile the offline pass sizes its
+         * adaptive crop against (`GyroPostProcessor.MAX_CROP_ZOOM`).
          */
         val ACTION = StabilizerTuning(
             rateTau = 0.22f,
@@ -120,7 +124,7 @@ data class StabilizerTuning(
             mode: StabilizationMode,
             assist: StabilizerAssist = StabilizerAssist.NONE
         ): StabilizerTuning {
-            val base = if (mode.usesPureSoftwareEis) ACTION else SMOOTH
+            val base = if (mode.usesPostProcessStabilization) ACTION else SMOOTH
             return when (assist) {
                 StabilizerAssist.NONE -> base
                 StabilizerAssist.OIS -> base.copy(

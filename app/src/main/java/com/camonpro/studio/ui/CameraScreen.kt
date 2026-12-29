@@ -2,6 +2,7 @@ package com.camonpro.studio.ui
 
 import android.view.SurfaceView
 import android.view.TextureView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,9 +49,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -468,6 +473,11 @@ private fun BottomControls(state: CameraUiState, viewModel: CameraViewModel) {
             Spacer(Modifier.height(8.dp))
         }
 
+        if (state.stabilizing) {
+            StabilizingPill(progress = state.stabilizeProgress)
+            Spacer(Modifier.height(8.dp))
+        }
+
         Text(
             text = statusLine(state),
             style = MaterialTheme.typography.labelSmall,
@@ -564,6 +574,62 @@ private fun GalleryThumbnailButton(
                 )
             }
         }
+        if (state.stabilizing) {
+            StabilizeRing(progress = state.stabilizeProgress, modifier = Modifier.matchParentSize())
+        }
+    }
+}
+
+/** Progress ring drawn over the gallery button while an `ACTION` clip is being rendered. */
+@Composable
+private fun StabilizeRing(progress: Float, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val stroke = 3.dp.toPx()
+        val inset = stroke / 2f
+        val diameter = size.minDimension - stroke
+        drawCircle(
+            color = Accent.copy(alpha = 0.3f),
+            radius = diameter / 2f,
+            style = Stroke(width = stroke)
+        )
+        drawArc(
+            color = Accent,
+            startAngle = -90f,
+            sweepAngle = 360f * progress.coerceIn(0f, 1f),
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = Size(diameter, diameter),
+            style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+    }
+}
+
+/**
+ * Compact `Menstabilkan 65%` pill shown while an `ACTION` clip is being warped in the background.
+ * The camera is already usable again at this point, so this is informational, not a modal state.
+ */
+@Composable
+private fun StabilizingPill(progress: Float, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color.Black.copy(alpha = 0.7f))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CircularProgressIndicator(
+            progress = { progress.coerceIn(0f, 1f) },
+            modifier = Modifier.size(12.dp),
+            color = Accent,
+            strokeWidth = 2.dp
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = "Menstabilkan ${(progress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }
 
@@ -781,18 +847,19 @@ private fun ColorEnginePanel(
 private fun engineBadge(state: CameraUiState): String {
     if (state.pipeline == PreviewPipeline.DIRECT) return "GL OFF · surface langsung"
     val hardware = when {
-        // ACTION is pure software Gyro-EIS: every hardware stabiliser is deliberately off.
-        state.stabilization == StabilizationMode.ACTION -> "EIS-3D"
+        // ACTION records raw frames with the lens stabiliser on and warps them afterwards.
+        state.stabilization.usesPostProcessStabilization && state.oisAvailable -> "OIS"
         // API 33 preview stabilization stabilises preview and recording together; the gyro layer
         // then only trims the residual (see StabilizerAssist).
-        state.previewStabilizationAvailable && state.stabilization.usesGyroEis -> "PSTAB"
+        state.previewStabilizationAvailable && state.stabilization.usesRealtimeGyroEis -> "PSTAB"
         state.oisAvailable -> "OIS"
         state.videoStabilizationAvailable -> "VSTAB"
         else -> "NO-HW"
     }
     val software = when {
-        state.stabilization == StabilizationMode.ACTION -> "+EIS 26%"
-        state.stabilization == StabilizationMode.SMOOTH -> "+EIS"
+        // The offline pass crops adaptively (15–26 %), so no fixed number is advertised here.
+        state.stabilization.usesPostProcessStabilization -> "+EIS POST"
+        state.stabilization.usesRealtimeGyroEis -> "+EIS"
         else -> ""
     }
     return "GL · ${state.colorProfile.chipLabel} · $hardware$software"

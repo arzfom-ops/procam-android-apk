@@ -56,6 +56,12 @@ class GyroStabilizer(context: Context) {
     private val lock = Any()
     private val history = QuaternionHistory()
 
+    /** Buffer for the ACTION post-processor; only filled while [logging] is true. */
+    private val logBuilder = GyroLogBuilder()
+
+    @Volatile
+    private var logging = false
+
     private val qRaw = FloatArray(4).also { QuaternionMath.identity(it) }
     private val qSmooth = FloatArray(4).also { QuaternionMath.identity(it) }
     private val qFrame = FloatArray(4)
@@ -147,6 +153,40 @@ class GyroStabilizer(context: Context) {
     }
 
     /**
+     * Starts the high-rate gyroscope log an `ACTION` recording hands to
+     * [VideoStabilizePostProcessor] once it stops.
+     *
+     * [startTimestampNs] is the `SystemClock.elapsedRealtimeNanos()` reading taken when
+     * `MediaRecorder.start()` returned: it anchors the clip's presentation timestamps (which the
+     * muxer rebases to 0) onto the `CLOCK_MONOTONIC` time base of `SensorEvent.timestamp`.
+     *
+     * The sensor is registered even when the live warp is off, because `ACTION` records raw OIS
+     * frames and does all the work afterwards.
+     */
+    fun beginRecordingLog(startTimestampNs: Long) {
+        if (released || logging) return
+        logging = true
+        synchronized(lock) { logBuilder.begin(startTimestampNs) }
+        if (!enabled) registerLocked()
+    }
+
+    /**
+     * Stops logging and returns an immutable snapshot of the samples. Safe to call when no log is
+     * running (returns an empty log), so every failure path can call it unconditionally.
+     */
+    fun endRecordingLog(): GyroLog {
+        logging = false
+        val log = synchronized(lock) { logBuilder.toLog() }
+        // Releasing the sensor matters: ACTION logs at SENSOR_DELAY_FASTEST, which keeps the
+        // sensor hub awake, and the live warp is off in that mode.
+        if (!enabled) {
+            runCatching { sensorManager?.unregisterListener(listener) }
+                .onFailure { Log.w(TAG, "unregisterListener after log failed", it) }
+        }
+        return log
+    }
+
+    /**
      * (Re)registers the sensor set the active tuning needs: the gyroscope integrated at the fastest
      * rate the HAL offers, plus the rotation vector when ACTION levels the horizon or when there is
      * no gyroscope at all.
@@ -156,7 +196,8 @@ class GyroStabilizer(context: Context) {
         runCatching { manager.unregisterListener(listener) }
         val sensors = buildList {
             activeGyroscope?.let { add(it) }
-            if (rotationVector != null && (activeGyroscope == null || activeTuning.horizonLock > 0f)) {
+            val needHorizon = enabled && activeTuning.horizonLock > 0f
+            if (rotationVector != null && (activeGyroscope == null || needHorizon)) {
                 add(rotationVector)
             }
         }
@@ -247,7 +288,9 @@ class GyroStabilizer(context: Context) {
     // ------------------------------------------------------------ sensor math
 
     private fun onGyroscope(event: SensorEvent, uncalibrated: Boolean) {
-        if (released || !enabled) return
+        if (released) return
+        val recordOnly = !enabled
+        if (recordOnly && !logging) return
         val profile = activeTuning
         val dt = sampleInterval(event.timestamp)
         val values = event.values
@@ -266,6 +309,8 @@ class GyroStabilizer(context: Context) {
             rateZ = values[2]
         }
         synchronized(lock) {
+            if (logging) logBuilder.append(event.timestamp, rateX, rateY, rateZ)
+            if (recordOnly) return
             rates[0] = rateX
             rates[1] = rateY
             rates[2] = rateZ
