@@ -2,6 +2,7 @@ package com.camonpro.studio.ui
 
 import android.view.SurfaceView
 import android.view.TextureView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,8 +50,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -263,7 +267,8 @@ private fun TexturePreviewLayer(
     modifier: Modifier = Modifier
 ) {
     val bufferAspect = state.previewAspect.takeIf { it > 0.01f } ?: (16f / 9f)
-    val mirror = if (state.isFront) -1f else 1f
+    // Same rule as the GL matrix: only the front lens can be mirrored, and only on request.
+    val mirror = if (state.isFront && state.mirrorPreview) -1f else 1f
     AndroidView(
         factory = { context ->
             TextureView(context).also { viewModel.attachPreview(it) }
@@ -468,13 +473,22 @@ private fun BottomControls(state: CameraUiState, viewModel: CameraViewModel) {
             style = MaterialTheme.typography.labelSmall,
             color = Color.White.copy(alpha = 0.75f)
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(10.dp))
 
-        Box(modifier = Modifier.fillMaxWidth()) {
-            ModeToggle(
-                mode = state.mode,
-                enabled = state.ready && !state.isRecording,
-                onSelect = viewModel::setMode,
+        ModeToggle(
+            mode = state.mode,
+            enabled = state.ready && !state.isRecording,
+            onSelect = viewModel::setMode,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
+        Spacer(Modifier.height(12.dp))
+
+        val context = LocalContext.current
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            // Standard camera layout: gallery shortcut left of the shutter, mirror toggle right.
+            GalleryThumbnailButton(
+                state = state,
+                onClick = { viewModel.openLatestCapture(context) },
                 modifier = Modifier.align(Alignment.CenterStart)
             )
             ShutterButton(
@@ -482,7 +496,115 @@ private fun BottomControls(state: CameraUiState, viewModel: CameraViewModel) {
                 onClick = viewModel::onShutterPressed,
                 modifier = Modifier.align(Alignment.Center)
             )
+            if (state.isFront) {
+                MirrorToggle(
+                    mirrored = state.mirrorPreview,
+                    enabled = state.ready,
+                    onToggle = viewModel::toggleMirrorPreview,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
+            }
         }
+    }
+}
+
+/**
+ * Circular shortcut to the newest capture. The thumbnail is decoded by the view model on a
+ * background thread; a video carries a play badge, and an empty album keeps a neutral placeholder.
+ */
+@Composable
+private fun GalleryThumbnailButton(
+    state: CameraUiState,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val thumbnail = state.latestThumbnail
+    Box(
+        modifier = modifier
+            .size(54.dp)
+            .clip(CircleShape)
+            .background(Color(0x66000000))
+            .border(
+                width = 2.dp,
+                color = Color.White.copy(alpha = if (thumbnail != null) 0.9f else 0.45f),
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (thumbnail != null) {
+            Image(
+                bitmap = thumbnail.asImageBitmap(),
+                contentDescription = "Buka galeri",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+            )
+        } else {
+            Text(
+                text = "GALERI",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.6f),
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        if (state.latestCaptureIsVideo && thumbnail != null) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.6f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "▶",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White
+                )
+            }
+        }
+    }
+}
+
+/** Flips the selfie preview in place; the recorded frames stay unmirrored either way. */
+@Composable
+private fun MirrorToggle(
+    mirrored: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(if (mirrored) Accent else Color(0x66000000))
+                .border(
+                    width = 1.5.dp,
+                    color = Color.White.copy(alpha = 0.5f),
+                    shape = CircleShape
+                )
+                .clickable(enabled = enabled, onClick = onToggle),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "⇋",
+                style = MaterialTheme.typography.titleMedium,
+                color = if (mirrored) Color.Black else Color.White,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = if (mirrored) "MIRROR ON" else "MIRROR",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (mirrored) Accent else Color.White.copy(alpha = 0.7f)
+        )
     }
 }
 
@@ -659,6 +781,9 @@ private fun ColorEnginePanel(
 private fun engineBadge(state: CameraUiState): String {
     if (state.pipeline == PreviewPipeline.DIRECT) return "GL OFF · surface langsung"
     val hardware = when {
+        // API 33 preview stabilization stabilises preview and recording together; the gyro layer
+        // then only trims the residual (see StabilizerAssist).
+        state.previewStabilizationAvailable && state.stabilization.usesGyroEis -> "PSTAB"
         state.oisAvailable -> "OIS"
         state.videoStabilizationAvailable -> "VSTAB"
         else -> "NO-HW"
