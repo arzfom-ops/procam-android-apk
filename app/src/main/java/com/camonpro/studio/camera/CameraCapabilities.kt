@@ -113,6 +113,17 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val supportsVideoStabilization: Boolean =
         videoStabilizationModes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
 
+    /**
+     * API 33 preview stabilization: the HAL stabilises the preview stream *and* the recorded stream
+     * with its own crop, so the software gyro-EIS layer only needs to trim the residual instead of
+     * running a second, competing stabiliser (which is what rubber-bands while panning).
+     */
+    val supportsPreviewStabilization: Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            videoStabilizationModes?.contains(
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            ) == true
+
     private val aeCompensationRange: Range<Int>? =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
 
@@ -188,34 +199,69 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     /**
      * Negotiates [preset] for [aspect]: the advertised size is filtered to the requested ratio so
      * the viewfinder, the recorder and the stills all share one geometry.
+     *
+     * [allowHighSpeed] = false skips the constrained high-speed session and settles on the highest
+     * fixed 30 fps range; the controller uses that as the safe fallback when a device advertises
+     * 60 fps but rejects the high-speed session.
      */
     fun resolveVideo(
         preset: VideoPreset,
-        aspect: AspectRatio = AspectRatio.RATIO_16_9
+        aspect: AspectRatio = AspectRatio.RATIO_16_9,
+        allowHighSpeed: Boolean = true
     ): ResolvedVideoConfig =
-        resolvedPresets.getOrPut("${preset.id}#${aspect.name}") { resolve(preset, aspect) }
+        resolvedPresets.getOrPut("${preset.id}#${aspect.name}#$allowHighSpeed") {
+            resolve(preset, aspect, allowHighSpeed)
+        }
 
-    private fun resolve(preset: VideoPreset, aspect: AspectRatio): ResolvedVideoConfig {
+    private fun resolve(
+        preset: VideoPreset,
+        aspect: AspectRatio,
+        allowHighSpeed: Boolean
+    ): ResolvedVideoConfig {
         val candidates = videoSizes.ifEmpty { previewSizes }
         val size = bestSizeForAspect(candidates, aspect, preset.width, preset.height)
         if (preset.fps <= 30) {
             val range = fpsRangeFor(preset.fps)
             return ResolvedVideoConfig(preset, size, range.upper, range, highSpeed = false, degraded = false)
         }
-        val highSpeedRange = highSpeedRangeFor(size, preset.fps)
-        if (highSpeedRange != null) {
-            return ResolvedVideoConfig(
-                preset = preset,
-                size = size,
-                fps = highSpeedRange.upper,
-                fpsRange = highSpeedRange,
-                highSpeed = true,
-                degraded = false
+        // Tier 1: a constrained high-speed session, the only session type that really delivers
+        // 60 fps on the CM7. It needs the recorder surface directly (see `startRecording`).
+        if (allowHighSpeed) {
+            highSpeedRangeFor(size, preset.fps)?.let { range ->
+                return ResolvedVideoConfig(
+                    preset = preset,
+                    size = size,
+                    fps = range.upper,
+                    fpsRange = range,
+                    highSpeed = true,
+                    degraded = false
+                )
+            }
+            // Some firmwares only advertise the 60 fps size through getHighSpeedVideoSizes() and
+            // leave it out of getOutputSizes(MediaRecorder): fall back to the high-speed size of the
+            // same aspect so the preset still records at its requested rate.
+            val highSpeedSize = bestSizeForAspect(
+                highSpeedSizes,
+                aspect,
+                preset.width,
+                preset.height
             )
+            if (highSpeedSize != size) {
+                highSpeedRangeFor(highSpeedSize, preset.fps)?.let { range ->
+                    return ResolvedVideoConfig(
+                        preset = preset,
+                        size = highSpeedSize,
+                        fps = range.upper,
+                        fpsRange = range,
+                        highSpeed = true,
+                        degraded = false
+                    )
+                }
+            }
         }
         // Tier 2: a standard session may still advertise the requested rate (e.g. [60,60]).
         // Tier 3: otherwise the highest advertised rate is used and the UI is told it degraded.
-        val standardRange = fpsRangeFor(preset.fps)
+        val standardRange = if (allowHighSpeed) fpsRangeFor(preset.fps) else steadyFpsRange(30)
         return ResolvedVideoConfig(
             preset = preset,
             size = size,
@@ -246,6 +292,16 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
         if (previewSizes.any { it == videoSize }) return videoSize
         return previewSizeFor(videoSize)
     }
+
+    /**
+     * Size of the surface Camera2 renders the preview into for [config].
+     *
+     * A constrained high-speed session only accepts buffers advertised by
+     * `getHighSpeedVideoSizes()`, so the usual 1080p preview cap cannot apply there — the
+     * negotiated high-speed size is used as-is. Everything else keeps the GL input size.
+     */
+    fun previewSurfaceSizeFor(config: ResolvedVideoConfig): Size =
+        if (config.highSpeed) config.size else glInputSizeFor(config.size)
 
     fun photoSize(aspect: AspectRatio): Size {
         val matching = photoSizes.filter { aspectMatches(it, aspect) }
@@ -278,12 +334,19 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
             ?: Range(fps, fps)
     }
 
-    /** High-speed FPS range for [size], or null when a constrained high-speed session cannot serve [fps]. */
+    /**
+     * High-speed FPS range for [size], or null when a constrained high-speed session cannot serve
+     * [fps].
+     *
+     * Only ranges that *top out* at [fps] qualify: a sensor advertising `[30, 120]` would otherwise
+     * be recorded at 120 fps while the preset (and the recorder) say 60, which plays back at half
+     * speed. The tightest range wins, so `[60, 60]` beats `[30, 60]`.
+     */
     fun highSpeedRangeFor(size: Size, fps: Int): Range<Int>? {
         if (highSpeedSizes.none { it == size }) return null
-        val ranges = highSpeedFpsRanges(size)
-        return ranges.firstOrNull { it.contains(fps) }
-            ?: ranges.filter { it.upper >= fps }.minByOrNull { it.upper }
+        return highSpeedFpsRanges(size)
+            .filter { it.contains(fps) && it.upper == fps }
+            .minByOrNull { it.upper - it.lower }
     }
 
     private fun highSpeedFpsRanges(size: Size): List<Range<Int>> {

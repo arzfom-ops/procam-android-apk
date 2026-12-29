@@ -47,6 +47,9 @@ class GyroStabilizer(context: Context) {
     private val smoothShake = FloatArray(3)
     private val shakeVelocity = FloatArray(3)
 
+    /** Smoothed |angular rate| per axis; drives the pan gate that fades the correction out. */
+    private val panSpeed = FloatArray(3)
+
     private val rotationMatrix = FloatArray(9)
     private val remappedMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
@@ -132,19 +135,36 @@ class GyroStabilizer(context: Context) {
     /**
      * Fills [out] with `[rotationDeg, panX, panY]` in device-normalised units and returns false when
      * no usable sample exists yet (the renderer then draws without EIS).
+     *
+     * The residual is passed through a deadzone first (micro jitter below it is not a shake at all)
+     * and scaled by a pan gate: once the operator pans faster than [StabilizerTuning.panFollowSpeed]
+     * the correction fades to [StabilizerTuning.panFollowFloor] instead of pulling the frame back,
+     * so the picture follows the hand instead of lagging behind it.
      */
     fun readOffset(out: FloatArray): Boolean {
         if (!enabled) return false
         val profile = activeTuning
         synchronized(lock) {
             if (!hasData) return false
-            val rollDeg = Math.toDegrees(smoothShake[2].toDouble()).toFloat() * profile.rollGain
+            val rollGate = StabilizerShaping.panGate(panSpeed[2], profile)
+            val yawGate = StabilizerShaping.panGate(panSpeed[1], profile)
+            val pitchGate = StabilizerShaping.panGate(panSpeed[0], profile)
+            val rollDeg = StabilizerShaping.deadzone(
+                Math.toDegrees(smoothShake[2].toDouble()).toFloat() * profile.rollGain,
+                profile.deadzoneDeg
+            ) * rollGate
             // Horizon lock counter-rotates by the measured roll; it runs opposite to the screen
             // rotation (see onRotationVector), hence the minus sign.
             val level = -horizonRollDeg * profile.horizonLock
             // Portrait axes: Z is the roll axis, Y yaws (horizontal pan), X pitches (vertical pan).
-            val panX = -smoothShake[1] * profile.panGain
-            val panY = smoothShake[0] * profile.panGain
+            val panX = -StabilizerShaping.deadzone(
+                smoothShake[1] * profile.panGain,
+                profile.deadzonePan
+            ) * yawGate
+            val panY = StabilizerShaping.deadzone(
+                smoothShake[0] * profile.panGain,
+                profile.deadzonePan
+            ) * pitchGate
             out[0] = (rollDeg + level).coerceIn(-profile.maxRollDeg, profile.maxRollDeg)
             out[1] = panX.coerceIn(-profile.maxPan, profile.maxPan)
             out[2] = panY.coerceIn(-profile.maxPan, profile.maxPan)
@@ -215,6 +235,8 @@ class GyroStabilizer(context: Context) {
         lowPassRate[axis] += (rate - lowPassRate[axis]) * rateAlpha
         val shakeRate = rate - lowPassRate[axis]
         shakeAngle[axis] = (shakeAngle[axis] + shakeRate * dt) * decay
+        // Intentional-motion speed, low-passed on the same time constant as the rate split.
+        panSpeed[axis] += (abs(rate) - panSpeed[axis]) * rateAlpha
         if (profile.springHz > 0f) {
             updateSpring(axis, dt, profile)
         } else {
@@ -252,6 +274,7 @@ class GyroStabilizer(context: Context) {
         shakeAngle.fill(0f)
         smoothShake.fill(0f)
         shakeVelocity.fill(0f)
+        panSpeed.fill(0f)
         smoothedRollDeg = 0f
         horizonRollDeg = 0f
         lastTimestampNs = 0L
