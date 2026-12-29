@@ -101,13 +101,23 @@ artifact `procam-debug-apk`.
 - `CameraGlRenderer` quad uses standard OpenGL texcoords (`v = 0` = bottom, `v = 1` = top) plus
   `getTransformMatrix()` as `uTexMatrix`; never pre-flip V in the quad and never add a Y flip in
   `ColorShaders` — either one double-flips the image and turns the preview upside down.
-- Encoder presentation timestamps must be **relative to the first frame** (`EncoderClock`). Feeding
-  `SurfaceTexture.timestamp` (uptime ns) to `eglPresentationTimeANDROID` makes MediaRecorder write a
-  ~1 hour duration for a 10 s clip. `EglCore.swapBuffers` treats `0` as a valid timestamp.
+- Encoder presentation timestamps must be **absolute `System.nanoTime()`** (`EncoderClock`), never
+  the camera's `SurfaceTexture.timestamp` (its epoch follows `SENSOR_INFO_TIMESTAMP_SOURCE` and is
+  often not CLOCK_MONOTONIC) and never 0-based relative PTS. `StagefrightRecorder` starts
+  `MPEG4Writer` with `kKeyTime = systemTime(SYSTEM_TIME_MONOTONIC)` and `AudioSource` stamps the
+  audio track from that same absolute value (+700 ms real-time initial delay), so a relative video
+  track leaves the muxer anchored at 0 with the audio at device uptime: the empty edit entry becomes
+  days long and `MediaRecorder.stop()` throws `RuntimeException: stop failed.` `EncoderClock` floors
+  every step at 1 µs so PTS stay strictly increasing for `MPEG4Writer`.
 - Recording teardown: `Camera2Controller` keeps the MediaStore descriptor in `recordingPfd` and
   closes it only after `MediaRecorder.release()`; `CameraGlRenderer.pauseEncoderAndWait()` is the
-  GL-thread barrier that guarantees no `eglSwapBuffers` is in flight before `recorder.stop()`.
-  `encoderFrameCount()` distinguishes "no frame reached the encoder" from a muxer failure.
+  GL-thread barrier that guarantees no `eglSwapBuffers` is in flight before `recorder.stop()`, and
+  `releaseEncoder()` runs after `stop()` but before `reset()/release()` so the EGL surface is gone
+  while the recorder surface is still alive. `encoderFrameCount()` distinguishes "no frame reached
+  the encoder" from a muxer failure — `stop()` is skipped entirely when that count is 0 or the clip
+  is shorter than `MIN_RECORDING_MS`, because `stop()` cannot produce a playable file there and
+  throws instead. `MediaRecorder` error/info callbacks log their `what`/`extra` codes and an error
+  stops the clip from the camera thread.
 - Cold CI dependency resolution can hit Maven Central HTTP 429. `org.gradle.parallel=false` plus
   `org.gradle.internal.repository.max.tentatives` / `initial.backoff` in `gradle.properties` retry
   with backoff; the Compose compiler plugin must stay on the Kotlin version bundled with AGP 9.

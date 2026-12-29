@@ -158,11 +158,17 @@ di suku paling kanan sehingga terjadi di frame buffer sensor. Encoder **tidak** 
 `MediaRecorder.setOrientationHint()` (dihitung ulang saat `startRecording()`) yang memutar file saat
 diputar, baik di jalur GL maupun DIRECT.
 
-**2. Durasi rekaman.** `EncoderClock` mengubah `SurfaceTexture.timestamp` (CLOCK_MONOTONIC sejak
-boot) menjadi waktu relatif terhadap frame pertama rekaman, selalu naik minimal 1 ns. Sebelumnya
-nilai uptime langsung dikirim ke `EGLExt.eglPresentationTimeANDROID`, sehingga MediaRecorder
-menuliskan durasi ~1 jam (`59:39:08`) untuk klip 10 detik. Clock di-reset di
-`createEncoderSurfaceLocked()`, `releaseEncoderLocked()` dan saat encoder diaktifkan.
+**2. Durasi rekaman & `MediaRecorder.stop()`.** `EncoderClock` memberi setiap frame encoder
+timestamp **absolut `System.nanoTime()`** (CLOCK_MONOTONIC), selalu naik minimal 1 µs.
+`StagefrightRecorder` memulai `MPEG4Writer` dengan `kKeyTime = systemTime(SYSTEM_TIME_MONOTONIC)`
+dan `AudioSource` menstempel track audio dari nilai absolut yang sama (ditambah delay awal 700 ms
+untuk perekaman real-time), jadi track video wajib berada di domain jam yang sama. Dua varian lama
+sama-sama salah: mengirim `SurfaceTexture.timestamp` (epoch-nya mengikuti
+`SENSOR_INFO_TIMESTAMP_SOURCE`, sering bukan CLOCK_MONOTONIC) dan mengubahnya menjadi waktu relatif
+terhadap frame pertama. Pada varian relatif, muxer berjangkar di 0 sementara track audio berada di
+uptime perangkat, sehingga entri *empty edit* menjadi berhari-hari (durasi terbaca `59:39:08` untuk
+klip 10 detik) dan `MediaRecorder.stop()` berakhir dengan `RuntimeException: stop failed.`.
+Clock di-reset di `releaseEncoderLocked()` dan saat encoder diaktifkan.
 
 **3. Rasio 4:3 / 16:9.** `AspectRatio` (`RATIO_4_3`, `RATIO_16_9`) ditoggle dari bar atas.
 `CameraCapabilities.resolveVideo(preset, aspect)` + `photoSize(aspect)` memilih ukuran dari
