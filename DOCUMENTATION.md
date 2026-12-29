@@ -37,7 +37,8 @@ app/src/main/java/com/camonpro/studio/
 │   ├── CameraCapabilities.kt     # Negosiasi resolusi/FPS + rentang ISO/Shutter/EV/Focus
 │   ├── CameraPresets.kt          # Definisi preset 4K/2K/1080p/720p & RAW/JPEG
 │   ├── ManualControls.kt         # ManualSettings (AUTO/PRO) + ManualProfile hasil clamping
-│   ├── GyroStabilizer.kt         # TYPE_GYROSCOPE + low-pass → offset rotasi/pan untuk EIS
+│   ├── GyroStabilizer.kt         # TYPE_GYROSCOPE → kuaternion 3D tersinkron timestamp frame
+│   ├── QuaternionMath.kt         # Integrasi/SLERP/homografi + ring buffer orientasi (murni Kotlin)
 │   ├── Stabilization.kt          # StabilizationMode (OFF/OIS/SMOOTH/ACTION) + tuning + PreviewPipeline
 │   └── CameraViewModel.kt        # State UI (preset, mode, PRO, audio, color, stabilisasi)
 ├── gl/                           # Fase 3 — color engine + gyro-EIS
@@ -124,11 +125,14 @@ mengangkat black level.
 * Lapis 1 — hardware: `LENS_OPTICAL_STABILIZATION_MODE_ON` saat lensa mendukung; bila tidak,
   `CONTROL_VIDEO_STABILIZATION_MODE_ON`. Keduanya tidak diminta bersamaan karena Camera2 menolak
   kombinasi itu pada mayoritas perangkat. High-speed constrained session tidak menerima key ini.
-* Lapis 2 — `GyroStabilizer` di thread `CamonPro-Gyro` (10 ms sampling): laju angular dipecah
-  low-pass (gerakan disengaja) dan residual (guncangan mikro), residual diintegrasikan secara
-  *leaky* supaya selalu kembali ke tengah, lalu dihaluskan sekali lagi. Hasilnya
-  `[rotationDeg, panX, panY]` yang dipakai `CameraGlRenderer` di dalam crop digital
-  (`StabilizerTuning.cropZoom`: 1.12f untuk `SMOOTH+`, 1.26f untuk `ACTION` — lihat 3f), berlaku
+* Lapis 2 — `GyroStabilizer` di thread `CamonPro-Gyro` (`SENSOR_DELAY_FASTEST`): setiap sampel
+  angular diintegrasikan menjadi kuaternion orientasi 3D dan disimpan di ring buffer
+  `QuaternionHistory` berkunci `SensorEvent.timestamp`. Saat frame digambar, orientasi diambil pada
+  `SurfaceTexture.timestamp` dikurangi offset readout 20–25 ms (domain `CLOCK_MONOTONIC` yang sama),
+  lalu dibandingkan dengan target yang dihaluskan SLERP adaptif. Koreksi
+  `q_corr = q_smooth ⊗ q_raw*` diubah menjadi homografi perspektif `K·R·K⁻¹` yang diskalakan field of
+  view, diputar ke frame kamera depan bila perlu, dan dibatasi ke slack crop
+  (`StabilizerTuning.cropZoom`: 1.12f untuk `SMOOTH+`, 1.26f untuk `ACTION` — lihat 3f/3i). Berlaku
   untuk kamera belakang **dan** depan, preview maupun encoder.
 * Fast shutter hint: saat `SMOOTH+`/`ACTION` + `AUTO`, `Camera2Controller` membaca
   `SENSOR_EXPOSURE_TIME`/`SENSOR_SENSITIVITY` dari `TotalCaptureResult`. Jika shutter lebih lambat
@@ -260,20 +264,17 @@ mencapai di bawah 1x, lalu `1x`/`2x`/`5x` yang difilter `<= maxZoomRatio`, denga
 `1.0x`/`2.4x` yang ikut berubah saat pinch. Fase 5 menambahkan sumber kedua untuk `0.6x`: lensa
 ultrawide di camera id tersembunyi (lihat 3g).
 
-**3. Mode `ACTION` (HyperSmooth-style).** `StabilizationMode.ACTION` menambah lapis software yang
-lebih agresif di atas OIS (tetap aktif di kamera belakang bila didukung):
+**3. Mode `ACTION` (RockSteady-style, Fase 7).** `StabilizationMode.ACTION` kini **murni software**:
+`Camera2Controller.applyStabilization()` mematikan OIS *dan* video/preview stabilization supaya jalur
+optik sensor sama persis dengan yang diintegrasikan gyro (lihat 3i):
 
 * `StabilizerTuning.ACTION` memakai crop digital 26% (`cropZoom = 1.26f`, vs 1.12f di `SMOOTH+`),
-  `rateTau` 0.22 s / `residualTau` 0.18 s sehingga jolt langkah kaki masuk ke suku residual,
-  spring-damper 2.2 Hz kritikal (menggantikan low-pass orde satu) yang menyerap guncangan tanpa
-  overshoot namun tetap mengikuti pan lambat, dan horizon lock 0.8;
+  `smoothTau` 0.12 s untuk SLERP yang lebih kuat meredam jolt langkah kaki, dan horizon lock 0.8;
 * `GyroStabilizer.setTuning()` dipanggil dari `updateGyroState()`; pada mode ini rotation vector
-  ikut diregistrasi (bersama gyroscope) untuk horizon lock, dan `readOffset()` mengembalikan
-  `roll + lock` yang dibatasi `maxRollDeg`/`maxPan`;
-* `PreviewGeometry.clampStabilizerOffset()` membatasi pan/roll ke slack crop
-  (`cropZoom·(|cos|+|sin|) ≥ 1 + |pan|`, roll maksimum `asin(cropZoom/√2) − 45°`), dipanggil
-  `CameraGlRenderer.composeMatrix()` sebelum MVP disusun, sehingga tepi hitam tidak pernah muncul di
-  preview maupun rekaman;
+  ikut diregistrasi (bersama gyroscope) untuk horizon lock kuaternion;
+* `QuaternionMath.clampAngle()` + `QuaternionMath.maxCorrectionRadians()` membatasi sudut koreksi ke
+  slack crop sebelum homografi disusun, sehingga tepi hitam tidak pernah muncul di preview maupun
+  rekaman;
 * `Camera2Controller.targetFpsRange()` mengunci `CONTROL_AE_TARGET_FPS_RANGE` ke range tetap
   tertinggi (`steadyFpsRange()`, `[30,30]` di CM7) agar AE tidak menurunkan shutter dan menimbulkan
   motion blur saat bergerak. Fast-shutter hint juga aktif untuk mode ini.
@@ -372,7 +373,7 @@ menerima `StabilizerAssist`:
 * `OIS` — gain roll/pan diturunkan (±25–30%) dan deadzone dilebarkan;
 * `HARDWARE_PREVIEW` — gain turun sampai ±65–75%, deadzone 1,8×, pan-follow lebih lambat.
 
-`cropZoom` tidak pernah berubah, jadi clamp `PreviewGeometry.clampStabilizerOffset()` tetap valid.
+`cropZoom` tidak pernah berubah, jadi clamp sudut `QuaternionMath.maxCorrectionRadians()` tetap valid.
 `StabilizerShaping` (Kotlin murni, diuji `StabilizerTuningTest`) menambahkan:
 
 * **deadzone** — residu di bawah ±0,08° (SMOOTH+) / ±0,12° (ACTION) diabaikan, jadi noise sensor
@@ -405,6 +406,60 @@ Size(128, 128), null)` di API 29+ (fallback `BitmapFactory` dengan `inSampleSize
 bulat di kiri shutter menampilkan thumbnail (border + badge play untuk video, placeholder `GALERI`
 bila kosong) dan membuka aplikasi galeri bawaan lewat `Intent(ACTION_VIEW)` dengan
 `FLAG_GRANT_READ_URI_PERMISSION`, dibungkus `runCatching` + toast bila tidak ada viewer.
+
+
+## 3i. Fase 7 — RockSteady 3D & 4K Clean
+
+**1. Gyro-EIS kuaternion tersinkron timestamp.** `QuaternionMath` (Kotlin murni, tanpa Android)
+berisi integrasi eksak sumbu-sudut (`q ⊗ exp(½ωΔt)`), SLERP jalur terpendek, konversi ke matriks
+rotasi, homografi terkalibrasi `K·R·K⁻¹`, dan `QuaternionHistory` — ring buffer kuaternion yang
+diindeks `SensorEvent.timestamp`. `GyroStabilizer`:
+
+* memakai `TYPE_GYROSCOPE` (atau `TYPE_GYROSCOPE_UNCALIBRATED` dengan pengurangan bias
+  `values[3..5]`) pada `SENSOR_DELAY_FASTEST`; rotation vector hanya ikut saat ACTION butuh horizon
+  lock atau saat tidak ada gyroscope;
+* menyimpan orientasi 3D per sampel, jadi `sampleCorrection(frameTimestampNs, frontFacing, mode,
+  outMatrix)` bisa mengambil orientasi pada waktu eksposur (`timestamp − readoutOffsetMs`) bukan
+  pada waktu draw. Inilah yang menutup lag fase 30–50 ms;
+* menghaluskan target dengan SLERP adaptif: `smoothTau` menahan high-frequency shake, `panSpeed`
+  membuka alpha saat pan disengaja, dan lonjakan rate besar (langkah kaki) menutupnya lagi;
+* menghitung `q_corr = q_smooth ⊗ q_raw*`, menambahkan horizon lock (ACTION), memetakan ke frame
+  kamera depan (`(w, −x, −y, z)` — modul depan terpasang 180° terhadap sumbu optik), lalu
+  `clampAngle()` ke `maxCorrectionRadians(cropZoom, tanHalfFov)` sebelum `homography()`;
+* `CameraGlRenderer` mengirim `surfaceTexture.timestamp` dan FOV (65° sisi panjang, sumbu pendek
+  mengikuti aspek) ke stabilizer, lalu memakai homografi hasilnya sebagai `H · …` di MVP.
+  `PreviewGeometry.rotateHomography()` memutar warp itu bersama kuad encoder (rekaman portrait),
+  sehingga goyangan vertikal tidak dikoreksi menyamping di surface landscape.
+
+**2. Crop margin eksak.** Dengan quad diskalakan `cropZoom`, koreksi yaw θ menggeser NDC sebesar
+`tan θ / tan(halfFov)` dan memiringkan tepi sebesar `tan θ · tan(halfFov)`, jadi batas aman adalah
+`tan θ ≤ (cropZoom − 1) / (1/tan + cropZoom·tan)`. 12% → ±2,1° (portrait), 26% → ±4,6°; diuji
+end-to-end di `QuaternionMathTest` (warp ter-clamp selalu menutup viewport, warp tanpa clamp
+membuka tepi hitam).
+
+**3. ACTION tanpa OIS.** OIS menggeser jalur optik di bawah integrasi kuaternion, sehingga gerakan
+yang diukur gyro dan piksel tidak lagi sepakat. `StabilizationMode.usesPureSoftwareEis` membuat
+`applyStabilization()` memaksa `LENS_OPTICAL_STABILIZATION_MODE_OFF` dan
+`CONTROL_VIDEO_STABILIZATION_MODE_OFF`, dan `updateGyroState()` memakai `StabilizerAssist.NONE`
+sehingga koreksi software berjalan penuh. OIS tetap aktif di `OIS` dan `SMOOTH+`.
+
+**4. Denoise shadow di shader.** `ColorShaders` menambahkan bilateral 3x3 berbobot luma (8 tap,
+spasial 1,0 di cross dan 0,7 di diagonal, bobot nol saat selisih luma > ~0,125) yang hanya bekerja
+di shadow (`1 − smoothstep(0.08, 0.38, luma)`) sebelum tone map/shadow lift. `ColorGrade.denoise`
+mengatur kekuatannya per profil (RICH/HDR/PURA 80 ≥ 0,5). Offset tap ditransformasi lewat
+`uTexMatrix`, jadi neighborhood tetap benar untuk buffer kamera yang diputar/di-flip.
+
+**5. Kurva profil & ISP.** `RICH` (lift 0,003), `HDR` (tone map 0,88) dan `PURA 80` (lift 0,008,
+shadowDepth 0,010, tone map 0,34) tidak lagi mengangkat bayangan hingga noise 8-bit terlihat.
+`applyProcessing()` mengganti NR MINIMAL/EDGE OFF dengan `NOISE_REDUCTION_MODE_FAST` +
+`EDGE_MODE_FAST` (fallback HQ/MINIMAL/OFF sesuai capability), sementara foto tetap memakai HQ di
+`applyStillQuality()`. `CameraCapabilities.flexibleFpsRange()` memilih range fleksibel
+(`[15,30]`/`[5,30]`) di mode non-ACTION agar AE bisa memperpanjang eksposur alih-alih menaikkan ISO;
+ACTION tetap `[30,30]`.
+
+**6. HEVC 4K/2K.** Preset `4k30` memakai HEVC 48 Mbps dan `2k30` HEVC 26 Mbps
+(`CameraPresets`), dengan fallback otomatis ke H.264 di `prepareRecorder()` bila encoder menolak
+setup HEVC. 1080p tetap H.264 agar kompatibel.
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 

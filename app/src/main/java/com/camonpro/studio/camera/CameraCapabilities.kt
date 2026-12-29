@@ -70,6 +70,10 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     val supportsEdgeModeOff: Boolean =
         edgeModes?.contains(CameraMetadata.EDGE_MODE_OFF) == true
 
+    /** Low-latency sharpening the live preview / video pipeline can request. */
+    val supportsEdgeFast: Boolean =
+        edgeModes?.contains(CameraMetadata.EDGE_MODE_FAST) == true
+
     /** Still-capture sharpness / denoise modes; a mode that is not advertised must never be sent. */
     val supportsEdgeHighQuality: Boolean =
         edgeModes?.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY) == true
@@ -332,6 +336,20 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
         }
         return aeFpsRanges.minByOrNull { minOf(abs(it.lower - fps), abs(it.upper - fps)) }
             ?: Range(fps, fps)
+    }
+
+    /**
+     * Flexible AE range that still ends at [fps], e.g. `[15, 30]` or `[5, 30]`.
+     *
+     * A fixed `[30, 30]` range forces AE to keep the shutter at 1/30 s and make up for a dark
+     * indoor scene with gain, which is exactly where the visible grain comes from. Letting the
+     * sensor drop to 15 fps lengthens the exposure and drops ISO by a full stop. The tightest
+     * flexible range wins (`[15, 30]` over `[5, 30]`) so the preview stutters as little as
+     * possible; `fpsRangeFor` is the fallback when the sensor only advertises fixed ranges.
+     */
+    fun flexibleFpsRange(fps: Int): Range<Int> {
+        val flexible = aeFpsRanges.filter { it.upper == fps && it.lower < fps }
+        return flexible.maxByOrNull { it.lower } ?: fpsRangeFor(fps)
     }
 
     /**

@@ -5,8 +5,9 @@ package com.camonpro.studio.gl
  *
  * A single program is compiled once ([CameraGlRenderer]); the look is switched by uniforms so a
  * colour-profile change never triggers a shader recompile. The geometry matrix carries the
- * cover-fit preview scaling, the front-camera mirror and the gyro-EIS crop/rotation, which keeps
- * `onDrawFrame` free of allocations.
+ * cover-fit preview scaling, the front-camera mirror and the gyro-EIS perspective warp, which keeps
+ * `onDrawFrame` free of allocations. The only multi-tap stage is the shadow-only denoise: eight
+ * luma-weighted taps that fade out on edges and above ~0.38 luma, so 4K detail stays crisp.
  */
 object ColorShaders {
 
@@ -45,12 +46,21 @@ object ColorShaders {
         uniform float uShadowDepth;
         uniform float uToneMap;
         uniform float uVignette;
+        uniform float uDenoise;
+        // One texel step in texcoord space, already multiplied by the SurfaceTexture transform so
+        // the 3x3 neighbourhood follows a rotated/flipped camera buffer.
+        uniform vec2 uTexelX;
+        uniform vec2 uTexelY;
 
         const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
         // Slope the HDR curve keeps at black; the shoulder keeps 1 / (1 + HDR_SHOULDER) of it at
         // white, which is what protects the highlights.
         const float HDR_SHOULDER = 1.4;
+
+        // Luma difference (0..1) at which a neighbour stops contributing to the denoise. 8.0 means
+        // a ~0.125 luma step: grain inside the noise band is averaged, a real edge is not.
+        const float DENOISE_EDGE = 8.0;
 
         // Normalised Reinhard: monotone, f(0) = 0, f(1) = 1, so white stays white while the toe
         // is lifted (slope 1 + HDR_SHOULDER) and the shoulder compressed (1 / (1 + HDR_SHOULDER)).
@@ -70,8 +80,51 @@ object ColorShaders {
             return mix(color, rolled, strength);
         }
 
+        // One tap of the edge-preserving 3x3: spatial weight of a cross tap is 1, of a diagonal
+        // 0.7, scaled down to zero as the neighbour's luma diverges from the centre. A rational
+        // falloff instead of exp() keeps the whole pass at eight multiply-adds per pixel.
+        vec3 bilateralTap(
+            vec2 offset,
+            float spatial,
+            vec3 center,
+            float centerLuma,
+            inout float weightSum
+        ) {
+            vec3 sampled = texture2D(uTexture, vTexCoord + offset).rgb;
+            float diff = abs(dot(sampled, LUMA) - centerLuma);
+            float weight = spatial * max(0.0, 1.0 - diff * DENOISE_EDGE);
+            weightSum += weight;
+            return sampled * weight;
+        }
+
+        // Shadow-only luma-weighted bilateral: fine sensor grain in flat dark areas is averaged,
+        // while edges (large luma steps) keep their weight near zero, so 4K detail stays crisp.
+        vec3 denoiseShadows(vec3 center, float centerLuma) {
+            float weightSum = 1.0;
+            vec3 sum = center;
+            sum += bilateralTap(uTexelX, 1.0, center, centerLuma, weightSum);
+            sum += bilateralTap(-uTexelX, 1.0, center, centerLuma, weightSum);
+            sum += bilateralTap(uTexelY, 1.0, center, centerLuma, weightSum);
+            sum += bilateralTap(-uTexelY, 1.0, center, centerLuma, weightSum);
+            sum += bilateralTap(uTexelX + uTexelY, 0.7, center, centerLuma, weightSum);
+            sum += bilateralTap(uTexelX - uTexelY, 0.7, center, centerLuma, weightSum);
+            sum += bilateralTap(-uTexelX + uTexelY, 0.7, center, centerLuma, weightSum);
+            sum += bilateralTap(-uTexelX - uTexelY, 0.7, center, centerLuma, weightSum);
+            return sum / weightSum;
+        }
+
         void main() {
-            vec3 color = max(texture2D(uTexture, vTexCoord).rgb, vec3(0.0));
+            vec3 raw = max(texture2D(uTexture, vTexCoord).rgb, vec3(0.0));
+            vec3 color = raw;
+            float rawLuma = dot(raw, LUMA);
+            // Denoise before the grade lifts the toe: the shadow lift must not amplify grain that
+            // is still in the frame. Full strength below ~0.08 luma, gone by ~0.38.
+            if (uDenoise > 0.0) {
+                float shadow = 1.0 - smoothstep(0.08, 0.38, rawLuma);
+                if (shadow > 0.0) {
+                    color = mix(raw, denoiseShadows(raw, rawLuma), uDenoise * shadow);
+                }
+            }
             color *= uWhiteBalance;
             color = toneMap(color, uToneMap);
 

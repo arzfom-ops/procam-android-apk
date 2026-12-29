@@ -14,6 +14,8 @@ package com.camonpro.studio.gl
  * @param toneMap `0..1` blend towards the real-time HDR tone-map curve (see `ColorShaders`), which
  *   lifts the toe and compresses the shoulder before the contrast stage. 0 leaves the frame alone.
  * @param vignette `0..1` radial falloff applied in screen space; 0 leaves the corners untouched.
+ * @param denoise `0..1` shadow-only edge-preserving denoise strength (see `ColorShaders`); 0
+ *   disables the extra taps entirely.
  */
 data class ColorGrade(
     val contrast: Float = 1f,
@@ -25,7 +27,8 @@ data class ColorGrade(
     val highlightSoftness: Float = 0f,
     val shadowDepth: Float = 0f,
     val toneMap: Float = 0f,
-    val vignette: Float = 0f
+    val vignette: Float = 0f,
+    val denoise: Float = 0f
 )
 
 /**
@@ -51,7 +54,8 @@ enum class ColorProfile(
             warmth = 0f,
             skinProtect = 0.35f,
             highlightSoftness = 0.35f,
-            shadowDepth = -0.012f
+            shadowDepth = -0.012f,
+            denoise = 0.30f
         )
     ),
     IPHONE_RICH(
@@ -61,12 +65,13 @@ enum class ColorProfile(
         grade = ColorGrade(
             contrast = 1.12f,
             saturation = 1.08f,
-            lift = 0.006f,
-            gain = 1.05f,
+            lift = 0.003f,
+            gain = 1.04f,
             warmth = 0.22f,
             skinProtect = 1.0f,
             highlightSoftness = 0.4f,
-            shadowDepth = -0.008f
+            shadowDepth = -0.008f,
+            denoise = 0.50f
         )
     ),
     CINEMATIC(
@@ -81,7 +86,8 @@ enum class ColorProfile(
             warmth = 0.18f,
             skinProtect = 0.8f,
             highlightSoftness = 0.3f,
-            shadowDepth = -0.022f
+            shadowDepth = -0.022f,
+            denoise = 0.35f
         )
     ),
     HDR(
@@ -97,7 +103,10 @@ enum class ColorProfile(
             skinProtect = 0.5f,
             highlightSoftness = 0.2f,
             shadowDepth = 0f,
-            toneMap = 1f
+            // Full-strength tone mapping doubles the shadow slope, so hold it just under 1 and let
+            // the denoise handle the 8-bit grain instead of amplifying it.
+            toneMap = 0.88f,
+            denoise = 0.60f
         )
     ),
     PURA_80(
@@ -107,14 +116,15 @@ enum class ColorProfile(
         grade = ColorGrade(
             contrast = 1.09f,
             saturation = 1.07f,
-            lift = 0.012f,
+            lift = 0.008f,
             gain = 1.01f,
             warmth = 0.09f,
             skinProtect = 0.9f,
             highlightSoftness = 0.5f,
-            shadowDepth = 0.016f,
-            toneMap = 0.4f,
-            vignette = 0f
+            shadowDepth = 0.010f,
+            toneMap = 0.34f,
+            vignette = 0f,
+            denoise = 0.55f
         )
     ),
     LEICA_AUTH(
@@ -131,7 +141,8 @@ enum class ColorProfile(
             highlightSoftness = 0.28f,
             shadowDepth = -0.026f,
             toneMap = 0f,
-            vignette = 0.18f
+            vignette = 0.18f,
+            denoise = 0.40f
         )
     ),
     LEICA_VIB(
@@ -148,7 +159,8 @@ enum class ColorProfile(
             highlightSoftness = 0.35f,
             shadowDepth = -0.010f,
             toneMap = 0.15f,
-            vignette = 0.08f
+            vignette = 0.08f,
+            denoise = 0.45f
         )
     ),
     WARM(
@@ -163,7 +175,8 @@ enum class ColorProfile(
             warmth = 0.9f,
             skinProtect = 0.6f,
             highlightSoftness = 0.35f,
-            shadowDepth = 0.008f
+            shadowDepth = 0.008f,
+            denoise = 0.35f
         )
     ),
     FLAT_LOG(
@@ -178,7 +191,8 @@ enum class ColorProfile(
             warmth = 0f,
             skinProtect = 0f,
             highlightSoftness = 0.55f,
-            shadowDepth = 0.012f
+            shadowDepth = 0.012f,
+            denoise = 0.30f
         )
     );
 
