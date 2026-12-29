@@ -12,6 +12,9 @@ testing (done); Phase 3.6 = encoder orientation for recordings + `CINEMATIC`/`HD
 detection, and the `ACTION` (HyperSmooth-style) stabilization mode (done). Phase 5 = front-preview
 mirror fix, physical-orientation capture (portrait/landscape photos & videos), hidden-camera-id
 ultrawide probe, and the `PURA 80`/`LEICA AUTH`/`LEICA VIB` color profiles with a vignette (done).
+Phase 6 = smooth-video work (1080p60 high-speed sessions, API 33 preview stabilization with an
+OIS/HW-aware gyro profile, deadzone + pan-follow shaping, close-then-configure session switches),
+the definitive selfie mirror (off by default, user toggle) and the gallery thumbnail button (done).
 Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
@@ -55,8 +58,9 @@ artifact `procam-debug-apk`.
   a high-speed session.
 - PRO values are always clamped twice: `ManualSettings.clampTo(profile)` in the ViewModel and
   `CameraCapabilities.clampIso/clampShutter/clampFocus/evIndexFor` when building the request.
-- Front camera: the preview TextureView is mirrored with `scaleX = -cover`; Camera2 JPEG/MP4 output
-  is not mirrored, so saved files stay readable (do not mirror the ImageReader buffer).
+- Front camera: the DIRECT preview TextureView is mirrored with `scaleX = -cover` only while the
+  mirror toggle is on; Camera2 JPEG/MP4 output is never mirrored, so saved files stay readable (do
+  not mirror the ImageReader buffer).
 - `SensorManager`, `AudioRecord` and `AudioDeviceCallback` are released in
   `DisposableEffect` (overlays), `CameraViewModel.onCleared()` (audio) and `Camera2Controller.shutdown()`.
 - Phase 3 preview has two pipelines (`PreviewPipeline.GL` / `DIRECT`). `Camera2Controller` never
@@ -91,9 +95,9 @@ artifact `procam-debug-apk`.
 - Fast shutter hint (`Camera2Controller.evaluateFastShutter`) briefly switches AE off with
   ISO-scaled exposure to hit `1/(2·fps)` and releases the lock every ~4 s. Anything that changes the
   exposure mode must call `fastShutter.reset()`.
-- Front-camera mirroring now happens in the GL matrix (preview EGL surface only); the encoder
-  surface is never mirrored so saved videos stay readable. The TextureView fallback still uses
-  `scaleX = -cover`.
+- Front-camera mirroring now happens in the GL matrix (preview EGL surface only) and only when the
+  UI toggle is on; the encoder surface is never mirrored so saved videos stay readable. The
+  TextureView fallback applies the same flag through `scaleX = -cover`.
 - Colour profiles are pure uniform values (`ColorProfile` → `ColorGrade`) on one GLSL program, so
   switching never recompiles a shader and the encoder is graded with exactly the same look as the
   preview. `ColorGrade.vignette` (`uVignette`, default `0f`) is the only screen-space term: the
@@ -173,13 +177,48 @@ artifact `procam-debug-apk`.
   `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
   `CONTROL_AF_TRIGGER_START` + `AE_PRECAPTURE_TRIGGER_START`, `FOCUSED_LOCKED` or 1.5 s timeout) and
   `fastShutter.reset()` runs before every still.
-- Front-camera mirror (Phase 5): the mirror is decided by the **lens only** —
-  `PreviewGeometry.previewMirror(frontFacing)`; the front preview is flipped once, the back never,
-  and the encoder is never mirrored. The Phase 4 `texMatrix` determinant test is gone: a negative
-  determinant also happens for a plain vertical flip, and a horizontal mirror and a vertical flip
-  differ only by a 180° rotation, so no sign test can tell "already mirrored" from "upside down" —
-  it left the CM7 selfie preview unmirrored (head left moved right). Never re-add the determinant
-  check, `mirrorInMvp`, or a plain `if (mirrorPreview) -scale[0]`.
+- Front-camera mirror (Phase 6, supersedes Phase 5): the CM7 front stream reaches the OES texture
+  **unmirrored**, so the quad must not flip it by default — the old unconditional
+  `previewMirror(frontFacing)` cancelled nothing and left the selfie preview inverted (head left
+  moved right). `PreviewGeometry.previewMirror(frontFacing, mirrorFront)` now returns true only for
+  the front lens **with the user toggle on** (`CameraGlRenderer.setMirrorPreview` →
+  `Camera2Controller.setMirrorPreview`, `CameraUiState.mirrorPreview`); the encoder is never
+  mirrored. Never re-add the Phase 4 `texMatrix` determinant test, `mirrorInMvp`, or a plain
+  `if (mirrorPreview) -scale[0]`: a negative determinant also happens for a plain vertical flip, so
+  no sign test can tell "already mirrored" from "upside down".
+
+## Smooth video (Phase 6)
+- 60 fps presets go through `createConstrainedHighSpeedCaptureSession()`. `resolveVideo()` only
+  accepts a high-speed range whose `upper == fps` (a `[30, 120]` range would record 120 fps behind a
+  60 fps preset), falls back to a high-speed size of the same aspect when the recorder size list
+  omits it, and finally degrades to a fixed 30 fps range with `degraded = true`. When the device
+  rejects the constrained session, `beginRecording` retries once with `forceStandardSession = true`
+  (30 fps standard session) instead of failing the clip.
+- High-speed sessions only accept buffers from `getHighSpeedVideoSizes()`, so the preview/OES
+  surface size comes from `CameraCapabilities.previewSurfaceSizeFor(config)`, not from the
+  1080p-capped `previewSizeFor()`. High-speed recordings always use the recorder surface directly
+  (`encoderUsesGl = false`), i.e. ungraded and without gyro-EIS; the UI says so.
+- `CameraCapabilities.supportsPreviewStabilization` (API 33 `PREVIEW_STABILIZATION`) is preferred
+  over OIS in SMOOTH+/ACTION: the HAL stabilises preview and recording together, and it is mutually
+  exclusive with lens OIS just like `CONTROL_VIDEO_STABILIZATION_MODE_ON`.
+- `StabilizerTuning.forMode(mode, assist)` is the single source of the software profile: `assist`
+  is `NONE`, `OIS` or `HARDWARE_PREVIEW` and only scales the gains/deadzones — `cropZoom` (the slack
+  the renderer clamps against) never changes. `Camera2Controller.updateGyroState()` picks the assist.
+- `StabilizerShaping` (pure Kotlin, unit tested) owns the shaping: a soft deadzone drops micro
+  jitter, and `panGate` keeps the full correction below half of `panFollowSpeed` before fading to
+  `panFollowFloor`, so a deliberate pan is followed instead of pulled back (the rubber-banding
+  look). `GyroStabilizer` low-passes `|rate|` per axis into `panSpeed` to drive the gate.
+- Session switches go through `closeSessionThen {}`: the old session is stopped and closed, and the
+  next one is only configured from its `onClosed` callback (400 ms timeout fallback). Configuring
+  while the HAL is still tearing the previous session down is what made 4K/2K switches flash
+  "Konfigurasi preview ditolak perangkat"; a rejected preview session is also retried once.
+  `closeSession()` stays for the paths that close the camera device right afterwards.
+- Gallery thumbnail: `MediaStoreSaver.latestCapture()` queries the album (newest `DATE_ADDED`,
+  `_ID`), `loadThumbnail()` uses `ContentResolver.loadThumbnail` on API 29+ (bounds-checked
+  `BitmapFactory` below), and `CameraViewModel` keeps `latestCaptureUri/Mime/IsVideo/Thumbnail` in
+  the UI state, refreshing on `onStart()` and after every save — always off the main thread. The
+  button launches `ACTION_VIEW` with the capture MIME and `FLAG_GRANT_READ_URI_PERMISSION` from the
+  composition context, with a toast fallback when no viewer exists.
 - Zoom (Phase 4): `CameraCapabilities` reads `CONTROL_ZOOM_RATIO_RANGE` into
   `minZoomRatio`/`maxZoomRatio`; `supportsZoom`/`hasUltraWide` drive the UI, and every value goes
   through `clampZoom()` before it reaches `CONTROL_ZOOM_RATIO` (an out-of-range ratio rejects the
