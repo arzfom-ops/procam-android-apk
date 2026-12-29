@@ -1,8 +1,11 @@
 package com.camonpro.studio.gl
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Locks the Phase 3.5 orientation fix: the preview must be upright for both lenses on the TECNO
@@ -10,6 +13,11 @@ import org.junit.Test
  * mirrored. Phase 3.6 adds the encoder geometry: a portrait recording counter-rotates the upright
  * picture inside the landscape recorder surface so it fills it without stretching and
  * `setOrientationHint()` lands it upright, while a landscape recording keeps the sensor frame.
+ *
+ * Phase 4 adds two more guarantees: a `SurfaceTexture` transform that already mirrors the front
+ * stream must not be mirrored a second time (and the same compensation keeps recorded clips
+ * readable), and the gyro-EIS offsets must stay inside the digital crop so no black edge can reach
+ * the frame.
  *
  * Quad convention (see `CameraGlRenderer.setupQuad`): vertex (-1, 1) carries the buffer's top-left
  * texel, (-1, -1) its bottom-left texel, and NDC +Y points up.
@@ -248,7 +256,249 @@ class PreviewGeometryTest {
         assertPoint(-1f, -1f, -1.12f, 1.12f)
     }
 
+    // ---------------------------------------------------------------- texture mirror
+
+    @Test
+    fun `texMatrix mirror is detected from the determinant`() {
+        // Plain camera transform: a rotation, i.e. orientation preserving.
+        assertFalse(PreviewGeometry.texMatrixMirrors(texMatrix(rotationDegrees = 0f)))
+        assertFalse(PreviewGeometry.texMatrixMirrors(texMatrix(rotationDegrees = 90f)))
+        // A reflection anywhere in the transform flips the determinant negative.
+        assertTrue(PreviewGeometry.texMatrixMirrors(texMatrix(0f, mirrorX = true)))
+        assertTrue(PreviewGeometry.texMatrixMirrors(texMatrix(90f, mirrorX = true)))
+    }
+
+    @Test
+    fun `quad mirror compensates the texture mirror`() {
+        // Front lens: exactly one mirror in the composite, whichever side provides it.
+        assertTrue(PreviewGeometry.mirrorInMvp(requestedMirror = true, texMatrixMirrors = false))
+        assertFalse(PreviewGeometry.mirrorInMvp(requestedMirror = true, texMatrixMirrors = true))
+        // Back lens: never mirrored, so a mirrored texture has to be flipped back.
+        assertFalse(PreviewGeometry.mirrorInMvp(requestedMirror = false, texMatrixMirrors = false))
+        assertTrue(PreviewGeometry.mirrorInMvp(requestedMirror = false, texMatrixMirrors = true))
+    }
+
+    @Test
+    fun `front preview is mirrored exactly once with a plain texture`() {
+        val tex = texMatrix(rotationDegrees = 90f)
+        buildPreviewWithTexture(tex, mirrorPreview = true)
+        assertTrue("selfie preview must be mirrored", drawnMirrored(tex))
+    }
+
+    @Test
+    fun `front preview is mirrored exactly once when the texture mirrors already`() {
+        // The TECNO CM7 front lens hands the stream over already mirrored; flipping the quad again
+        // was the double-mirror bug.
+        val tex = texMatrix(rotationDegrees = 90f, mirrorX = true)
+        buildPreviewWithTexture(tex, mirrorPreview = true)
+        assertTrue("selfie preview must be mirrored", drawnMirrored(tex))
+    }
+
+    @Test
+    fun `back preview is never mirrored`() {
+        val plain = texMatrix(rotationDegrees = 90f)
+        buildPreviewWithTexture(plain, mirrorPreview = false)
+        assertFalse("back preview must not be mirrored", drawnMirrored(plain))
+
+        val mirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
+        buildPreviewWithTexture(mirrored, mirrorPreview = false)
+        assertFalse("mirrored texture must be flipped back", drawnMirrored(mirrored))
+    }
+
+    @Test
+    fun `recorded video is never mirrored for either lens`() {
+        // Plain texture: nothing to compensate, so the quad itself must not flip either.
+        val plain = texMatrix(rotationDegrees = 90f)
+        buildEncoderWithTexture(plain, sensor = 270, display = 0, front = true)
+        assertNotMirrored()
+        assertFalse("front clip must stay readable", drawnMirrored(plain))
+
+        // Mirrored texture (the CM7 front stream): the quad flips it back, so the stored frame is
+        // upright and readable even though the quad matrix itself is a reflection.
+        val frontMirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
+        buildEncoderWithTexture(frontMirrored, sensor = 270, display = 0, front = true)
+        assertFalse("front clip must stay readable", drawnMirrored(frontMirrored))
+
+        val backMirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
+        buildEncoderWithTexture(backMirrored, sensor = 90, display = 0, front = false)
+        assertFalse("back clip must stay readable", drawnMirrored(backMirrored))
+    }
+
+    // ---------------------------------------------------------------- stabilisation crop
+
+    @Test
+    fun `action crop absorbs more roll than smooth`() {
+        // 26% crop leaves room for ~18 degrees of roll, the 12% crop for ~7.4.
+        assertEquals(18.0f, PreviewGeometry.maxRollForCrop(1.26f), 0.2f)
+        assertEquals(7.4f, PreviewGeometry.maxRollForCrop(1.12f), 0.2f)
+        assertEquals(0f, PreviewGeometry.maxRollForCrop(1f), EPS)
+    }
+
+    @Test
+    fun `stabiliser offsets are clamped to the crop slack`() {
+        val offset = floatArrayOf(0f, 5f, -5f)
+        PreviewGeometry.clampStabilizerOffset(
+            offset,
+            cropZoom = 1.26f,
+            maxRollDeg = 4.5f,
+            maxPan = 0.08f
+        )
+        assertEquals(0.08f, offset[1], EPS)
+        assertEquals(-0.08f, offset[2], EPS)
+        assertCoversViewport(offset[0], offset[1], offset[2], zoom = 1.26f)
+
+        // The raw offsets would have exposed a black edge, so the clamp is what saves the frame.
+        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, 0f, 5f, -5f, 1.26f)
+        assertFalse("unclamped pan should leave the viewport", coversViewport())
+    }
+
+    @Test
+    fun `roll is clamped to what the crop can rotate`() {
+        val offset = floatArrayOf(45f, 0f, 0f)
+        PreviewGeometry.clampStabilizerOffset(
+            offset,
+            cropZoom = 1.26f,
+            maxRollDeg = 4.5f,
+            maxPan = 0.08f
+        )
+        assertEquals(4.5f, offset[0], EPS)
+        assertCoversViewport(offset[0], offset[1], offset[2], zoom = 1.26f)
+
+        // A profile that allows more roll than the crop can absorb is limited by the geometry.
+        val aggressive = floatArrayOf(45f, 0f, 0f)
+        PreviewGeometry.clampStabilizerOffset(aggressive, 1.12f, maxRollDeg = 45f, maxPan = 0.5f)
+        assertEquals(PreviewGeometry.maxRollForCrop(1.12f), aggressive[0], 0.01f)
+        assertCoversViewport(aggressive[0], aggressive[1], aggressive[2], zoom = 1.12f)
+    }
+
+    @Test
+    fun `no crop means no stabilisation offset`() {
+        val offset = floatArrayOf(3f, 0.2f, 0.2f)
+        PreviewGeometry.clampStabilizerOffset(
+            offset,
+            cropZoom = 1f,
+            maxRollDeg = 4.5f,
+            maxPan = 0.08f
+        )
+        assertEquals(0f, offset[0], EPS)
+        assertEquals(0f, offset[1], EPS)
+        assertEquals(0f, offset[2], EPS)
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    /**
+     * Stand-in for `SurfaceTexture.getTransformMatrix()`: an orientation-preserving rotation (the
+     * transform already delivers the stream upright on the CM7) with an optional horizontal mirror,
+     * which is what the front lens adds on that device.
+     */
+    private fun texMatrix(rotationDegrees: Float, mirrorX: Boolean = false): FloatArray {
+        val radians = Math.toRadians(rotationDegrees.toDouble())
+        val c = cos(radians).toFloat()
+        val s = sin(radians).toFloat()
+        val m = FloatArray(16)
+        // Column-major 4x4: u' = c·u - s·v + tu, v' = s·u + c·v + tv.
+        m[0] = c
+        m[1] = s
+        m[4] = -s
+        m[5] = c
+        m[10] = 1f
+        m[15] = 1f
+        if (mirrorX) {
+            // u' = 1 - u: negate the first row and move the origin back into [0, 1].
+            m[0] = -m[0]
+            m[4] = -m[4]
+            m[8] = -m[8]
+            m[12] = 1f - m[12]
+        }
+        return m
+    }
+
+    /**
+     * Mirrors `CameraGlRenderer.composePreviewMatrix()`: cover-fit into a portrait viewfinder and
+     * flip the quad only when the texture does not already do it.
+     */
+    private fun buildPreviewWithTexture(tex: FloatArray, mirrorPreview: Boolean) {
+        val scale = PreviewGeometry.coverScale(9f / 16f, 1080f / 1920f)
+        val mirrored = PreviewGeometry.mirrorInMvp(
+            requestedMirror = mirrorPreview,
+            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(tex)
+        )
+        PreviewGeometry.buildMvp(
+            out = mvp,
+            baseX = if (mirrored) -scale[0] else scale[0],
+            baseY = scale[1],
+            rotationDegrees = 0,
+            eisRollDegrees = 0f,
+            eisPanX = 0f,
+            eisPanY = 0f,
+            zoom = 1f
+        )
+    }
+
+    /** Mirrors `CameraGlRenderer.composeEncoderMatrix()`, including its mirror compensation. */
+    private fun buildEncoderWithTexture(
+        tex: FloatArray,
+        sensor: Int,
+        display: Int,
+        front: Boolean
+    ) {
+        val rotation = PreviewGeometry.rotationDegrees(sensor, display, front)
+        val quarterTurn = rotation % 180 == 90
+        val rotatedAspect = PreviewGeometry.rotatedAspect(1920, 1080, rotation)
+        val scale = PreviewGeometry.encoderScale(rotatedAspect, 16f / 9f, quarterTurn)
+        val mirrored = PreviewGeometry.mirrorInMvp(
+            requestedMirror = false,
+            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(tex)
+        )
+        PreviewGeometry.buildMvp(
+            out = mvp,
+            baseX = if (mirrored) -scale[0] else scale[0],
+            baseY = scale[1],
+            rotationDegrees = PreviewGeometry.encoderQuadRotation(rotation),
+            eisRollDegrees = 0f,
+            eisPanX = 0f,
+            eisPanY = 0f,
+            zoom = 1f
+        )
+    }
+
+    /**
+     * What the shader actually shows: the quad vertex is drawn at `mvp · (x, y)` and samples
+     * `texMatrix · ((x+1)/2, (y+1)/2)`, so the picture is mirrored on screen exactly when the
+     * composite of the two maps reverses orientation, i.e. when the product of their determinants
+     * is negative.
+     */
+    private fun drawnMirrored(tex: FloatArray): Boolean {
+        val texDet = tex[0] * tex[5] - tex[1] * tex[4]
+        val mvpDet = mvp[0] * mvp[5] - mvp[1] * mvp[4]
+        return texDet * mvpDet < 0f
+    }
+
+    /** Asserts that the scaled/rotated/shifted quad still covers NDC [-1, 1] on both axes. */
+    private fun assertCoversViewport(roll: Float, panX: Float, panY: Float, zoom: Float) {
+        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, roll, panX, panY, zoom)
+        assertTrue(
+            "black edge at roll=$roll pan=($panX, $panY) zoom=$zoom",
+            coversViewport()
+        )
+    }
+
+    private fun coversViewport(): Boolean {
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (corner in CORNERS) {
+            PreviewGeometry.transform(mvp, corner[0], corner[1], point)
+            minX = minOf(minX, point[0])
+            maxX = maxOf(maxX, point[0])
+            minY = minOf(minY, point[1])
+            maxY = maxOf(maxY, point[1])
+        }
+        return minX <= -1f + COVER_EPS && maxX >= 1f - COVER_EPS &&
+            minY <= -1f + COVER_EPS && maxY >= 1f - COVER_EPS
+    }
 
     /**
      * Mirrors `CameraGlRenderer.composeEncoderMatrix()`: the same geometry `PreviewGeometry`
@@ -362,6 +612,9 @@ class PreviewGeometryTest {
 
     private companion object {
         const val EPS = 1e-4f
+
+        /** Float slack when checking that a corner sits exactly on the viewport edge. */
+        const val COVER_EPS = 1e-3f
 
         /** Quad vertices, in the order `CameraGlRenderer.setupQuad()` builds them. */
         val CORNERS = arrayOf(

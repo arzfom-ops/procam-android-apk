@@ -26,8 +26,8 @@ import kotlin.math.sin
  * [ColorShaders] program and drawn twice from the same texture:
  *
  * 1. the preview window surface (`SurfaceView`), rotated upright for the current display
- *    (`sensorOrientation - displayRotation`), cover-fitted, mirrored for the front camera and
- *    cropped/rotated by the gyro-EIS matrix;
+ *    (`sensorOrientation - displayRotation`), cover-fitted, mirrored exactly once for the front
+ *    camera (see [composePreviewMatrix]) and cropped/rotated by the gyro-EIS matrix;
  * 2. the `MediaRecorder` input surface while recording, never mirrored. The upright picture is
  *    counter-rotated inside the landscape recorder surface so it fills it without stretching and
  *    `setOrientationHint()` brings it upright at playback (see [composeEncoderMatrix]).
@@ -640,6 +640,10 @@ class CameraGlRenderer(private val listener: Listener) {
      * `SurfaceTexture.getTransformMatrix()` already delivers the Camera2 stream upright on the
      * TECNO CM7, so only the display aspect (swapped on quarter turns) and front-camera mirror are
      * applied in `uMvp` — rotating again by `sensorOrientation` turns the preview sideways.
+     *
+     * The same transform also mirrors the front stream on some devices, so the quad is only
+     * flipped when the texture is not (see [PreviewGeometry.mirrorInMvp]): the selfie preview ends
+     * up mirrored exactly once, like the stock camera, and the back preview never is.
      */
     private fun composePreviewMatrix(out: FloatArray) {
         val rotation = PreviewGeometry.rotationDegrees(
@@ -650,9 +654,13 @@ class CameraGlRenderer(private val listener: Listener) {
         val videoAspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
         val viewAspect = if (outputHeight > 0) outputWidth.toFloat() / outputHeight else videoAspect
         val scale = PreviewGeometry.coverScale(videoAspect, viewAspect)
+        val mirrored = PreviewGeometry.mirrorInMvp(
+            requestedMirror = mirrorPreview,
+            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(texMatrix)
+        )
         composeMatrix(
             out = out,
-            baseX = if (mirrorPreview) -scale[0] else scale[0],
+            baseX = if (mirrored) -scale[0] else scale[0],
             baseY = scale[1],
             rotationDegrees = 0
         )
@@ -664,8 +672,10 @@ class CameraGlRenderer(private val listener: Listener) {
      * already upright (see [composePreviewMatrix]), so a portrait recording counter-rotates the
      * quad a quarter turn and cover-fits the reciprocal aspect; the upright picture then fills the
      * landscape surface proportionally and the player's turn lands it upright. A landscape
-     * recording keeps the frame as it is and only cover-fits it. The encoder output is never
-     * mirrored, for either lens, so saved files stay readable.
+     * recording keeps the frame as it is and only cover-fits it.
+     *
+     * The output is never mirrored, for either lens, so text in saved videos stays readable — a
+     * front stream that arrives already mirrored through `texMatrix` is flipped back here.
      */
     private fun composeEncoderMatrix(out: FloatArray) {
         // Same value Camera2Controller hands to setOrientationHint(): sensor ±/∓ display.
@@ -679,9 +689,13 @@ class CameraGlRenderer(private val listener: Listener) {
         val encoderAspect =
             if (encoderHeight > 0) encoderWidth.toFloat() / encoderHeight else rotatedAspect
         val scale = PreviewGeometry.encoderScale(rotatedAspect, encoderAspect, quarterTurn)
+        val mirrored = PreviewGeometry.mirrorInMvp(
+            requestedMirror = false,
+            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(texMatrix)
+        )
         composeMatrix(
             out = out,
-            baseX = scale[0],
+            baseX = if (mirrored) -scale[0] else scale[0],
             baseY = scale[1],
             rotationDegrees = PreviewGeometry.encoderQuadRotation(rotation)
         )
@@ -692,12 +706,25 @@ class CameraGlRenderer(private val listener: Listener) {
         var roll = 0f
         var panX = 0f
         var panY = 0f
+        var cropZoom = 1f
         if (eisEnabled) {
             val stabilizer = stabilizer
-            if (stabilizer != null && stabilizer.readOffset(offsetBuffer)) {
-                roll = -offsetBuffer[0]
-                panX = -offsetBuffer[1]
-                panY = -offsetBuffer[2]
+            if (stabilizer != null) {
+                // ACTION crops harder (26%) than SMOOTH+ (12%); the offsets are clamped to that
+                // slack so no black edge can ever reach the preview or the recorded frame.
+                val tuning = stabilizer.tuning
+                cropZoom = tuning.cropZoom
+                if (stabilizer.readOffset(offsetBuffer)) {
+                    PreviewGeometry.clampStabilizerOffset(
+                        out = offsetBuffer,
+                        cropZoom = tuning.cropZoom,
+                        maxRollDeg = tuning.maxRollDeg,
+                        maxPan = tuning.maxPan
+                    )
+                    roll = -offsetBuffer[0]
+                    panX = -offsetBuffer[1]
+                    panY = -offsetBuffer[2]
+                }
             }
         }
         if (rotationDegrees != 0 && (panX != 0f || panY != 0f)) {
@@ -719,7 +746,7 @@ class CameraGlRenderer(private val listener: Listener) {
             eisRollDegrees = roll,
             eisPanX = panX,
             eisPanY = panY,
-            zoom = if (eisEnabled) EIS_CROP_ZOOM else 1f
+            zoom = cropZoom
         )
     }
 
@@ -763,9 +790,6 @@ class CameraGlRenderer(private val listener: Listener) {
 
     private companion object {
         const val TAG = "CamonProGl"
-
-        /** 12% digital crop — the slack the gyro-EIS needs to shift/rotate inside. */
-        const val EIS_CROP_ZOOM = 1.12f
 
         const val BYTES_PER_FLOAT = 4
         const val STRIDE_BYTES = 4 * BYTES_PER_FLOAT
