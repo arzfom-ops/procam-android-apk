@@ -235,17 +235,18 @@ muat di layar sempit.
 
 ## 3f. Fase 4 — Mirror Depan, Zoom & Mode ACTION
 
-**1. Mirror kamera depan (double-mirror).** `SurfaceTexture.getTransformMatrix()` pada TECNO CM7
-sudah memirror stream kamera depan, sementara `composePreviewMatrix()` juga membalik X saat
-`mirrorPreview == true` — hasilnya selfie terbalik dibanding kamera bawaan. `PreviewGeometry` kini
-membaca determinan blok 2x2 kiri-atas `texMatrix` (`m00·m11 - m01·m10`): nilai negatif berarti
-transform sudah mengandung refleksi. `PreviewGeometry.mirrorInMvp(requestedMirror, texMatrixMirrors)`
-membandingkan (XOR) kebutuhan mirror dengan fakta itu, sehingga:
+**1. Mirror kamera depan.** Percobaan pertama (Fase 4) membaca determinan blok 2x2 kiri-atas
+`texMatrix` (`m00·m11 - m01·m10`) dan menganggap nilai negatif berarti `SurfaceTexture` sudah
+memirror stream. Itu keliru: determinan negatif juga muncul untuk **flip vertikal**, dan mirror
+horizontal dengan flip vertikal hanya berbeda 180° rotasi, sehingga uji tanda tidak bisa membedakan
+"sudah dimirror" dari "terbalik atas-bawah". Di CM7 hasilnya preview selfie **tidak** dimirror
+(kepala ke kiri bergerak ke kanan). Fase 5 membuang uji determinan:
 
-* preview depan dimirror **tepat satu kali** — oleh `texMatrix` atau oleh kuad, tidak keduanya;
-* preview belakang tidak pernah dimirror (refleksi dari `texMatrix`, jika ada, dibalik kembali);
-* frame encoder tidak pernah dimirror untuk kedua lensa, jadi teks pada video tersimpan tetap
-  terbaca. `composeEncoderMatrix()` memakai kompensasi yang sama.
+* `PreviewGeometry.previewMirror(frontFacing)` mengembalikan mirror **berdasarkan lensa saja** —
+  preview depan dibalik X tepat satu kali (seperti kamera bawaan), preview belakang tidak pernah;
+* frame encoder dan foto tidak pernah dimirror, jadi teks pada video/foto tersimpan tetap terbaca;
+* `CameraGlRenderer.composePreviewMatrix()` memakai nilai itu untuk tanda `baseX`, dan
+  `composeEncoderMatrix()` selalu `baseX = +scale[0]`.
 
 **2. Zoom (pinch + chip cepat).** `CameraCapabilities` membaca
 `CONTROL_ZOOM_RATIO_RANGE` (API 30+) menjadi `minZoomRatio`/`maxZoomRatio`, plus `supportsZoom` dan
@@ -256,7 +257,8 @@ di `openInternal()` saat berganti lensa. Di UI, `Modifier.zoomGestures` memakai
 `detectTransformGestures` pada lapisan di atas preview (di bawah kontrol, jadi tombol tetap dapat
 tap) dan `ZoomBar` menampilkan chip cepat: `0.6x` (atau `minZoomRatio`) hanya bila sensor benar-benar
 mencapai di bawah 1x, lalu `1x`/`2x`/`5x` yang difilter `<= maxZoomRatio`, dengan pembacaan aktif
-`1.0x`/`2.4x` yang ikut berubah saat pinch.
+`1.0x`/`2.4x` yang ikut berubah saat pinch. Fase 5 menambahkan sumber kedua untuk `0.6x`: lensa
+ultrawide di camera id tersembunyi (lihat 3g).
 
 **3. Mode `ACTION` (HyperSmooth-style).** `StabilizationMode.ACTION` menambah lapis software yang
 lebih agresif di atas OIS (tetap aktif di kamera belakang bila didukung):
@@ -275,6 +277,74 @@ lebih agresif di atas OIS (tetap aktif di kamera belakang bila didukung):
 * `Camera2Controller.targetFpsRange()` mengunci `CONTROL_AE_TARGET_FPS_RANGE` ke range tetap
   tertinggi (`steadyFpsRange()`, `[30,30]` di CM7) agar AE tidak menurunkan shutter dan menimbulkan
   motion blur saat bergerak. Fast-shutter hint juga aktif untuk mode ini.
+
+## 3g. Fase 5 — Orientasi Fisik, Lensa Ultrawide Tersembunyi & Profil Leica
+
+**1. Orientasi fisik untuk foto dan video.** Activity dikunci `android:screenOrientation="portrait"`,
+jadi `Display.getRotation()` selalu `ROTATION_0` dan `JPEG_ORIENTATION` / `setOrientationHint()`
+selalu menghasilkan nilai portrait — foto dan video yang diambil dalam posisi landscape tersimpan
+miring 90°. `camera/DeviceOrientation.kt` menambahkan `OrientationEventListener` yang dibungkus
+kelas lifecycle-aware (`DeviceOrientationListener`):
+
+* `DeviceOrientation.quadrantOf()` memetakan sudut listener (0/90/180/270) ke `Surface.ROTATION_*`;
+* `DeviceOrientation.rotationFor()` menahan kuadran lama sampai perangkat masuk **12°** ke kuadran
+  baru (`HYSTERESIS_DEGREES`), sehingga HP yang digenggam tidak berkedip antara portrait dan
+  landscape saat sudutnya berada di 45°/135°/225°/315°;
+* `CameraViewModel.onStart()`/`onStop()` meng-`enable()`/`disable()` listener (dan `onCleared()`
+  melepasnya sekali lagi), jadi accelerometer tidak pernah hidup di background;
+* `Camera2Controller.setDeviceOrientation()` menyimpan rotasi fisik, lalu
+  `captureRotationDegrees()` dipakai `jpegOrientation()` — satu sumber untuk `JPEG_ORIENTATION` dan
+  `MediaRecorder.setOrientationHint()`. Hasilnya: landscape (fisik 90/270) menghasilkan hint
+  `0`/`180` (foto & video landscape tegak), portrait tetap `90`/`270`.
+
+Preview tetap memakai rotasi **display** (0) supaya viewfinder tidak ikut berputar di UI yang
+terkunci portrait. Matriks encoder juga tetap memakai rotasi display: kuad membalik putaran
+`SurfaceTexture` (`PreviewGeometry.encoderQuadRotation()`), sehingga frame yang disimpan kembali
+menjadi buffer sensor apa adanya — dan hint fisik di atas menjelaskan buffer itu dengan tepat.
+Memakai rotasi fisik di kuad akan menghapus quarter-turn dan meregangkan gambar portrait ke
+permukaan landscape 16:9.
+
+**2. Lensa ultrawide di camera id tersembunyi.** Di CM7 `cameraIdList` hanya berisi `"0"` (belakang)
+dan `"1"` (depan), dan `CONTROL_ZOOM_RATIO_RANGE` id `"0"` mulai dari `1.0f`, sehingga chip `0.6x`
+tidak pernah muncul walau sensor ultrawide ada. `CameraCapabilities.probeUltrawideLens()` mencoba
+id `"2"`, `"3"`, `"4"`, `"5"` (konstanta `HIDDEN_CAMERA_IDS`) dengan `getCameraCharacteristics()`
+dalam `runCatching`:
+
+* kandidat harus `LENS_FACING_BACK` dan panjang fokus terpendeknya ≤ 85% lensa utama
+  (`LENS_INFO_AVAILABLE_FOCAL_LENGTHS`), yang terlebar menang;
+* label chip = `focalUtama / focalUltrawide` dibulatkan 0,1 dan dijepit ke `0.4..0.9` (mis. `0.6f`);
+* bila semua id melempar `IllegalArgumentException`/`CameraAccessException`/`SecurityException`,
+  hasilnya `null` dan UI tetap bersih di 1x — tidak ada crash.
+
+`Camera2Controller` mem-probe sekali (`probeUltrawideOnce()`), menyimpan `ultrawideLens`, dan:
+
+* `useUltrawideLens()` membuka `openInternal(ultrawideId, fallbackId = "0")`;
+* `useMainLens(ratio)` kembali ke id `"0"` dan menerapkan rasio yang diminta
+  (`pendingZoomRatio`) setelah kamera terbuka;
+* `openCamera` yang ditolak OEM, atau `CameraDevice.onError`, otomatis kembali ke id `"0"` dengan
+  notifikasi, dan chip `0.6x` hilang dari UI;
+* `CameraUiState.ultrawideZoom`/`ultrawideActive` + `onZoomChanged()` membuat chip menampilkan
+  `0.6x` (label lensa) saat lensa ultrawide aktif, sementara `1x`/`2x`/`5x` tetap rasio lensa utama
+  (rentang zoom lensa utama dipertahankan di state selama ultrawide aktif agar chip tidak berubah).
+  `selectZoomChip()` memisahkan "pindah lensa" dari `setZoom()` (pinch) supaya pinch tidak pernah
+  memicu buka-tutup kamera.
+
+**3. Profil warna Huawei Pura 80 & Leica.** `ColorGrade` mendapat uniform baru
+`vignette` (default `0f`, jadi profil lama tidak berubah). `ColorShaders` menambahkan
+`uVignette`: radius dihitung dari posisi kuad di NDC (`vScreen`), jadi vignette selalu mengikuti
+frame — bukan tekstur sensor yang mungkin diputar — dan hanya `smoothstep(0.45, 1.0)` di sudut yang
+digelapkan (maksimum 35% pada `uVignette = 1`). Tiga preset baru:
+
+* `PURA_80` (`PURA 80`) — XMAGE: warna kaya/bersih, `shadowDepth +0.016` (shadow terangkat),
+  `highlightSoftness 0.5` + `toneMap 0.4` (dynamic range lebar), kontras 1.09, kulit hangat
+  (`warmth 0.09`, `skinProtect 0.9`), tanpa vignette;
+* `LEICA_AUTH` (`LEICA AUTH`) — kontras 1.19, `shadowDepth -0.026`, saturasi 0.96, hangat klasik
+  0.15, vignette `0.18`;
+* `LEICA_VIB` (`LEICA VIB`) — lebih terang (`gain 1.03`) dan vivid (saturasi 1.16), kontras 1.14,
+  shoulder 0.35, vignette `0.08`.
+
+Chip-nya otomatis muncul di `Row` yang bisa di-scroll (`ColorProfile.entries`), dan `ColorProfileTest`
+mengunci label, vignette, serta hubungan Authentic vs Vibrant.
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 

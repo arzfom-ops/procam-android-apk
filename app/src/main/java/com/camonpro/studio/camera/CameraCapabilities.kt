@@ -3,6 +3,7 @@ package com.camonpro.studio.camera
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.MediaRecorder
@@ -12,6 +13,15 @@ import android.util.Size
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * An ultrawide sensor that is not part of `CameraManager.getCameraIdList()` but still answers
+ * `getCameraCharacteristics()`; several MediaTek/TECNO firmwares park it there.
+ *
+ * @param cameraId id the Camera2 service accepts in `openCamera`.
+ * @param zoomLabel approximate ratio against the main back lens (`0.6f` for `0.6x`).
+ */
+data class UltrawideLens(val cameraId: String, val zoomLabel: Float)
 
 /**
  * Snapshot of everything the app is allowed to ask from one camera, read straight from
@@ -130,6 +140,11 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
     /** True when the lens reaches below 1x, i.e. an ultrawide field of view is available. */
     val hasUltraWide: Boolean
         get() = supportsZoom && minZoomRatio < 1f
+
+    /** Shortest focal length of the lens in mm; 0 when the sensor does not advertise it. */
+    val minFocalLength: Float =
+        characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            ?.filter { it > 0f }?.minOrNull() ?: 0f
 
     private val aeCompensationStep: Float =
         characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
@@ -395,11 +410,67 @@ class CameraCapabilities(cameraId: String, characteristics: CameraCharacteristic
 
     private fun area(size: Size): Long = size.width.toLong() * size.height.toLong()
 
-    private companion object {
+    companion object {
         /** 4:3 and 16:9 must not catch 16:10 or 5:4 buffers. */
-        const val ASPECT_TOLERANCE = 0.03
+        private const val ASPECT_TOLERANCE = 0.03
 
         /** Zoom is fixed at 1x when the sensor advertises no `CONTROL_ZOOM_RATIO_RANGE`. */
-        const val MIN_ZOOM_FALLBACK = 1f
+        private const val MIN_ZOOM_FALLBACK = 1f
+
+        /** Camera id of the main back lens; the ultrawide is the reference for its focal length. */
+        const val MAIN_BACK_ID = "0"
+
+        /** Ids some OEM firmwares use for a lens that `cameraIdList` does not advertise. */
+        val HIDDEN_CAMERA_IDS = listOf("2", "3", "4", "5")
+
+        /** A candidate counts as ultrawide only when it is this much shorter than the main lens. */
+        private const val ULTRAWIDE_FOCAL_RATIO = 0.85f
+
+        /** Plausible range for the chip label; anything wider/narrower is a bogus characteristic. */
+        private val ULTRAWIDE_LABEL_RANGE = 0.4f..0.9f
+
+        /**
+         * Looks for an ultrawide sensor behind [HIDDEN_CAMERA_IDS], i.e. an id that
+         * `getCameraIdList()` hides but that still answers `getCameraCharacteristics()`.
+         *
+         * A candidate has to be back-facing and significantly wider than [mainBackId] (shortest
+         * focal length at most [ULTRAWIDE_FOCAL_RATIO] of the main one). Every probe is wrapped:
+         * an OEM that throws `IllegalArgumentException`, `CameraAccessException` or
+         * `SecurityException` for the hidden ids simply yields `null`, and the UI stays at 1x.
+         */
+        fun probeUltrawideLens(
+            cameraManager: CameraManager,
+            mainBackId: String = MAIN_BACK_ID
+        ): UltrawideLens? {
+            val mainFocal = runCatching {
+                cameraManager.getCameraCharacteristics(mainBackId)
+                    .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.filter { it > 0f }?.minOrNull()
+            }.getOrNull() ?: return null
+            val advertised = runCatching { cameraManager.cameraIdList.toSet() }
+                .getOrDefault(emptySet())
+
+            var widest: UltrawideLens? = null
+            var widestFocal = mainFocal * ULTRAWIDE_FOCAL_RATIO
+            HIDDEN_CAMERA_IDS.forEach { id ->
+                if (id in advertised) return@forEach
+                val caps = runCatching {
+                    CameraCapabilities(id, cameraManager.getCameraCharacteristics(id))
+                }.getOrNull() ?: return@forEach
+                if (caps.lensFacing != CameraCharacteristics.LENS_FACING_BACK) return@forEach
+                if (caps.minFocalLength <= 0f || caps.minFocalLength >= widestFocal) return@forEach
+                widestFocal = caps.minFocalLength
+                widest = UltrawideLens(id, zoomLabelFor(mainFocal, caps.minFocalLength))
+            }
+            return widest
+        }
+
+        /** Focal-length ratio between the main and the ultrawide lens, rounded to the chip label. */
+        private fun zoomLabelFor(mainFocal: Float, ultrawideFocal: Float): Float {
+            if (ultrawideFocal <= 0f) return 1f
+            val ratio = (mainFocal / ultrawideFocal)
+                .coerceIn(ULTRAWIDE_LABEL_RANGE.start, ULTRAWIDE_LABEL_RANGE.endInclusive)
+            return (ratio * 10f).roundToInt() / 10f
+        }
     }
 }

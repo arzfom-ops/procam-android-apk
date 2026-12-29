@@ -30,7 +30,8 @@ import kotlin.math.sin
  *    camera (see [composePreviewMatrix]) and cropped/rotated by the gyro-EIS matrix;
  * 2. the `MediaRecorder` input surface while recording, never mirrored. The upright picture is
  *    counter-rotated inside the landscape recorder surface so it fills it without stretching and
- *    `setOrientationHint()` brings it upright at playback (see [composeEncoderMatrix]).
+ *    `setOrientationHint()` — which follows the phone's *physical* orientation, since the UI is
+ *    portrait-locked — brings it upright at playback (see [composeEncoderMatrix]).
  *    Encoder frames are timestamped with `System.nanoTime()`, the absolute monotonic clock the
  *    muxer stamps its audio track (and the real-time 700 ms initial delay) with; a 0-based video
  *    track makes `MediaRecorder.stop()` fail (see [EncoderClock]).
@@ -67,9 +68,6 @@ class CameraGlRenderer(private val listener: Listener) {
 
     @Volatile
     private var colorProfile: ColorProfile = ColorProfile.NATURAL
-
-    @Volatile
-    private var mirrorPreview = false
 
     @Volatile
     private var sensorOrientation = 90
@@ -109,6 +107,7 @@ class CameraGlRenderer(private val listener: Listener) {
     private var uHighlightSoftness = -1
     private var uShadowDepth = -1
     private var uToneMap = -1
+    private var uVignette = -1
 
     private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
@@ -201,16 +200,11 @@ class CameraGlRenderer(private val listener: Listener) {
         colorProfile = profile
     }
 
-    fun setMirrorPreview(mirror: Boolean) {
-        mirrorPreview = mirror
-    }
-
     /**
      * Geometry of the current camera/screen pair, taken from
      * `CameraCharacteristics.SENSOR_ORIENTATION` and the display rotation. The preview is rotated
      * by `sensorOrientation - displayRotation` (front: `sensorOrientation + displayRotation`) and
-     * mirrored horizontally. The same value is what `Camera2Controller` hands to
-     * `MediaRecorder.setOrientationHint()`, so the encoder matrix can counter-rotate against it.
+     * mirrored horizontally for the front lens (see [composePreviewMatrix]).
      */
     fun setOrientation(sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean) {
         this.sensorOrientation = sensorOrientation
@@ -479,6 +473,7 @@ class CameraGlRenderer(private val listener: Listener) {
         uHighlightSoftness = GLES20.glGetUniformLocation(program, "uHighlightSoftness")
         uShadowDepth = GLES20.glGetUniformLocation(program, "uShadowDepth")
         uToneMap = GLES20.glGetUniformLocation(program, "uToneMap")
+        uVignette = GLES20.glGetUniformLocation(program, "uVignette")
         GLES20.glUniform1i(uTexture, 0)
     }
 
@@ -641,9 +636,9 @@ class CameraGlRenderer(private val listener: Listener) {
      * TECNO CM7, so only the display aspect (swapped on quarter turns) and front-camera mirror are
      * applied in `uMvp` — rotating again by `sensorOrientation` turns the preview sideways.
      *
-     * The same transform also mirrors the front stream on some devices, so the quad is only
-     * flipped when the texture is not (see [PreviewGeometry.mirrorInMvp]): the selfie preview ends
-     * up mirrored exactly once, like the stock camera, and the back preview never is.
+     * The mirror is decided by the lens, never by the texture transform (see
+     * [PreviewGeometry.previewMirror]): the selfie preview is flipped exactly once, like the stock
+     * camera, and the back preview never is.
      */
     private fun composePreviewMatrix(out: FloatArray) {
         val rotation = PreviewGeometry.rotationDegrees(
@@ -654,10 +649,7 @@ class CameraGlRenderer(private val listener: Listener) {
         val videoAspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
         val viewAspect = if (outputHeight > 0) outputWidth.toFloat() / outputHeight else videoAspect
         val scale = PreviewGeometry.coverScale(videoAspect, viewAspect)
-        val mirrored = PreviewGeometry.mirrorInMvp(
-            requestedMirror = mirrorPreview,
-            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(texMatrix)
-        )
+        val mirrored = PreviewGeometry.previewMirror(frontFacing)
         composeMatrix(
             out = out,
             baseX = if (mirrored) -scale[0] else scale[0],
@@ -674,11 +666,14 @@ class CameraGlRenderer(private val listener: Listener) {
      * landscape surface proportionally and the player's turn lands it upright. A landscape
      * recording keeps the frame as it is and only cover-fits it.
      *
-     * The output is never mirrored, for either lens, so text in saved videos stays readable — a
-     * front stream that arrives already mirrored through `texMatrix` is flipped back here.
+     * The output is never mirrored, for either lens, so text in saved videos stays readable.
      */
     private fun composeEncoderMatrix(out: FloatArray) {
-        // Same value Camera2Controller hands to setOrientationHint(): sensor ±/∓ display.
+        // The SurfaceTexture rotation, i.e. the orientation of the picture inside the OES texture.
+        // Deliberately *not* the phone's physical rotation: the quad undoes this turn, so the stored
+        // frame is the sensor buffer again and `setOrientationHint()` (which follows the physical
+        // rotation) describes it exactly. Turning the quad by the physical rotation instead would
+        // drop the quarter turn and stretch the portrait picture across the landscape surface.
         val rotation = PreviewGeometry.rotationDegrees(
             sensorOrientation = sensorOrientation,
             displayRotationDegrees = displayRotationDegrees,
@@ -689,13 +684,9 @@ class CameraGlRenderer(private val listener: Listener) {
         val encoderAspect =
             if (encoderHeight > 0) encoderWidth.toFloat() / encoderHeight else rotatedAspect
         val scale = PreviewGeometry.encoderScale(rotatedAspect, encoderAspect, quarterTurn)
-        val mirrored = PreviewGeometry.mirrorInMvp(
-            requestedMirror = false,
-            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(texMatrix)
-        )
         composeMatrix(
             out = out,
-            baseX = if (mirrored) -scale[0] else scale[0],
+            baseX = scale[0],
             baseY = scale[1],
             rotationDegrees = PreviewGeometry.encoderQuadRotation(rotation)
         )
@@ -772,6 +763,7 @@ class CameraGlRenderer(private val listener: Listener) {
         GLES20.glUniform1f(uHighlightSoftness, grade.highlightSoftness)
         GLES20.glUniform1f(uShadowDepth, grade.shadowDepth)
         GLES20.glUniform1f(uToneMap, grade.toneMap)
+        GLES20.glUniform1f(uVignette, grade.vignette)
 
         buffer.position(0)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, buffer)

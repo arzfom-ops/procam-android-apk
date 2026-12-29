@@ -13,6 +13,7 @@ package com.camonpro.studio.gl
  * @param shadowDepth negative values deepen shadows, positive values lift them.
  * @param toneMap `0..1` blend towards the real-time HDR tone-map curve (see `ColorShaders`), which
  *   lifts the toe and compresses the shoulder before the contrast stage. 0 leaves the frame alone.
+ * @param vignette `0..1` radial falloff applied in screen space; 0 leaves the corners untouched.
  */
 data class ColorGrade(
     val contrast: Float = 1f,
@@ -23,7 +24,8 @@ data class ColorGrade(
     val skinProtect: Float = 0f,
     val highlightSoftness: Float = 0f,
     val shadowDepth: Float = 0f,
-    val toneMap: Float = 0f
+    val toneMap: Float = 0f,
+    val vignette: Float = 0f
 )
 
 /**
@@ -96,6 +98,57 @@ enum class ColorProfile(
             highlightSoftness = 0.2f,
             shadowDepth = 0f,
             toneMap = 1f
+        )
+    ),
+    PURA_80(
+        label = "Pura 80",
+        chipLabel = "PURA 80",
+        description = "XMAGE: warna kaya dan bersih, shadow terangkat, highlight aman, kulit hangat natural",
+        grade = ColorGrade(
+            contrast = 1.09f,
+            saturation = 1.07f,
+            lift = 0.012f,
+            gain = 1.01f,
+            warmth = 0.09f,
+            skinProtect = 0.9f,
+            highlightSoftness = 0.5f,
+            shadowDepth = 0.016f,
+            toneMap = 0.4f,
+            vignette = 0f
+        )
+    ),
+    LEICA_AUTH(
+        label = "Leica Authentic",
+        chipLabel = "LEICA AUTH",
+        description = "Leica Authentic: kontras dalam, shadow pekat, saturasi terkendali, hangat klasik",
+        grade = ColorGrade(
+            contrast = 1.19f,
+            saturation = 0.96f,
+            lift = 0.004f,
+            gain = 0.98f,
+            warmth = 0.15f,
+            skinProtect = 0.7f,
+            highlightSoftness = 0.28f,
+            shadowDepth = -0.026f,
+            toneMap = 0f,
+            vignette = 0.18f
+        )
+    ),
+    LEICA_VIB(
+        label = "Leica Vibrant",
+        chipLabel = "LEICA VIB",
+        description = "Leica Vibrant: lebih terang dan hidup, kontras halus, highlight lembut",
+        grade = ColorGrade(
+            contrast = 1.14f,
+            saturation = 1.16f,
+            lift = 0.006f,
+            gain = 1.03f,
+            warmth = 0.10f,
+            skinProtect = 0.8f,
+            highlightSoftness = 0.35f,
+            shadowDepth = -0.010f,
+            toneMap = 0.15f,
+            vignette = 0.08f
         )
     ),
     WARM(

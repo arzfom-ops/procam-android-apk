@@ -514,7 +514,8 @@ private fun Modifier.zoomGestures(enabled: Boolean, viewModel: CameraViewModel):
 
 /**
  * Quick-zoom chips above the controls plus the live ratio, which is what the pinch gesture writes
- * into the view model. `0.6x` only appears when the sensor really advertises an ultrawide floor.
+ * into the view model. `0.6x` appears when the sensor advertises an ultrawide floor *or* when the
+ * device hides an ultrawide lens behind an unadvertised camera id (then the chip switches lens).
  */
 @Composable
 private fun ZoomBar(
@@ -544,7 +545,7 @@ private fun ZoomBar(
                 label = formatZoomChip(value),
                 selected = abs(state.zoom - value) < ZOOM_CHIP_TOLERANCE,
                 enabled = state.ready && state.zoomAvailable,
-                onClick = { viewModel.setZoom(value) }
+                onClick = { viewModel.selectZoomChip(value) }
             )
         }
         Spacer(Modifier.weight(1f))

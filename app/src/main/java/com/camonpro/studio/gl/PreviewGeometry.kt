@@ -83,25 +83,18 @@ internal object PreviewGeometry {
     }
 
     /**
-     * True when `SurfaceTexture.getTransformMatrix()` already reflects the stream horizontally.
+     * Whether the preview quad has to be flipped in X.
      *
-     * The transform matrix is a 2D affine map of the texture coordinates, so its upper-left 2x2
-     * determinant is the signed area scale: a reflection flips the sign. Some devices (the TECNO
-     * CM7 front lens) hand the front stream over already mirrored here, which is exactly the
-     * mirroring `CameraGlRenderer` used to apply a second time.
-     */
-    fun texMatrixMirrors(texMatrix: FloatArray): Boolean =
-        texMatrix[0] * texMatrix[5] - texMatrix[1] * texMatrix[4] < 0f
-
-    /**
-     * Whether the quad still has to be flipped in X to reach the requested mirror state.
+     * The mirror is decided by the lens alone: the front preview is mirrored exactly once (like the
+     * stock camera, so turning the head left moves the picture left) and the back preview never is.
      *
-     * A reflection in the texture (see [texMatrixMirrors]) and a reflection on the quad cancel out,
-     * so the two are compared instead of added: the result is a picture mirrored exactly once when
-     * [requestedMirror] is true and never mirrored when it is false.
+     * The `SurfaceTexture` transform matrix cannot tell us that the stream is "already mirrored":
+     * its upper-left 2x2 determinant is negative for a plain vertical flip as well, and a horizontal
+     * mirror and a vertical flip are the same linear map up to a 180° rotation, so the sign cannot
+     * distinguish them. Reading the determinant as "the texture mirrors" is what left the CM7
+     * selfie preview unmirrored.
      */
-    fun mirrorInMvp(requestedMirror: Boolean, texMatrixMirrors: Boolean): Boolean =
-        requestedMirror != texMatrixMirrors
+    fun previewMirror(frontFacing: Boolean): Boolean = frontFacing
 
     /**
      * Clamps `[rollDeg, panX, panY]` (see `GyroStabilizer.readOffset`) to the slack the digital

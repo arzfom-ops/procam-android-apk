@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 data class PresetOption(
     val preset: VideoPreset,
@@ -55,6 +56,12 @@ data class CameraUiState(
     val zoom: Float = 1f,
     val minZoom: Float = 1f,
     val maxZoom: Float = 1f,
+    /**
+     * Zoom label of the ultrawide sensor when the device hides one behind an unadvertised camera
+     * id (`0.6x`); null when only the main back lens is reachable.
+     */
+    val ultrawideZoom: Float? = null,
+    val ultrawideActive: Boolean = false,
     val notice: String? = null
 ) {
     val isFront: Boolean
@@ -67,16 +74,21 @@ data class CameraUiState(
         get() = manual.isPro
 
     val zoomAvailable: Boolean
-        get() = maxZoom > minZoom
+        get() = maxZoom > minZoom || ultrawideZoom != null
 
     /**
-     * Quick-zoom chips for the current lens: the ultrawide floor only when the sensor really reaches
-     * below 1x, then the classic 1x / 2x / 5x steps filtered to the advertised maximum.
+     * Quick-zoom chips for the current lens: the ultrawide floor (a hidden camera id when the OEM
+     * exposes one, otherwise the advertised zoom floor) and the classic 1x / 2x / 5x steps filtered
+     * to the main lens' maximum.
      */
     val zoomChips: List<Float>
         get() {
             val chips = mutableListOf<Float>()
-            if (minZoom < 1f) chips += minZoom
+            val ultrawide = ultrawideZoom
+            when {
+                ultrawide != null -> chips += ultrawide
+                minZoom < 1f -> chips += minZoom
+            }
             listOf(1f, 2f, 5f).forEach { step -> if (step in minZoom..maxZoom) chips += step }
             return chips
         }
@@ -102,12 +114,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val profile = capabilities.manualProfile()
             val clamped = capabilities.clampManual(_state.value.manual)
             if (clamped != _state.value.manual) controller.setManual(clamped)
+            val ultrawide = controller.ultrawideLens
             _state.update { current ->
                 val selected = current.selectedPresetId
                     .takeIf { id -> options.any { it.preset.id == id } }
                     ?: options.first().preset.id
-                // A lens switch reopens the camera at 1x; a preset/aspect change keeps the framing.
-                val lensChanged = current.cameraId != capabilities.cameraId
+                val onUltrawide = ultrawide != null && capabilities.cameraId == ultrawide.cameraId
+                val backLens = capabilities.lensFacing == CameraCharacteristics.LENS_FACING_BACK
                 current.copy(
                     ready = true,
                     cameraId = capabilities.cameraId,
@@ -121,9 +134,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     manual = clamped,
                     oisAvailable = capabilities.supportsOpticalStabilization,
                     videoStabilizationAvailable = capabilities.supportsVideoStabilization,
-                    minZoom = capabilities.minZoomRatio,
-                    maxZoom = capabilities.maxZoomRatio,
-                    zoom = capabilities.clampZoom(if (lensChanged) 1f else current.zoom)
+                    // The hidden ultrawide is a back-lens shortcut; the front sensor has none.
+                    ultrawideZoom = if (backLens) ultrawide?.zoomLabel else null,
+                    ultrawideActive = onUltrawide,
+                    // Keep the main sensor's range while the ultrawide is open so the chips stay put.
+                    minZoom = if (onUltrawide) current.minZoom else capabilities.minZoomRatio,
+                    maxZoom = if (onUltrawide) current.maxZoom else capabilities.maxZoomRatio
                 )
             }
         }
@@ -135,6 +151,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         override fun onGlFallback(message: String) {
             _state.update { it.copy(pipeline = PreviewPipeline.DIRECT) }
             showNotice(message)
+        }
+
+        override fun onZoomChanged(ratio: Float) {
+            _state.update { it.copy(zoom = ratio) }
         }
 
         override fun onPreviewLayout(previewSize: Size, displayAspect: Float) {
@@ -192,6 +212,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val controller: Camera2Controller =
         Camera2Controller(application.applicationContext, listener, audioInput)
 
+    /**
+     * Physical orientation for capture. The activity is portrait-locked, so this listener — not
+     * `Display.getRotation()` — is what keeps landscape photos and videos upright.
+     */
+    private val orientationListener = DeviceOrientationListener(application.applicationContext) {
+        controller.setDeviceOrientation(it)
+    }
+
     fun attachPreview(view: TextureView) = controller.attachPreview(view)
 
     fun attachGlPreview(view: SurfaceView) = controller.attachGlPreview(view)
@@ -209,17 +237,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onStart() {
         controller.open()
+        // Registered only while the screen is started: no accelerometer in the background.
+        orientationListener.enable()
+        if (orientationListener.current != DeviceOrientation.UNKNOWN) {
+            controller.setDeviceOrientation(orientationListener.current)
+        }
         if (!_state.value.isRecording) audioInput.startMeter()
     }
 
     fun onStop() {
+        orientationListener.disable()
         controller.pause()
         audioInput.stopMeter()
     }
 
     fun switchCamera() = controller.switchCamera()
 
-    /** Pinch and quick-zoom chips: the ratio is clamped to the sensor's advertised range. */
+    /** Zoom ratio on the active lens; clamped to the range the UI knows about. */
     fun setZoom(ratio: Float) {
         val current = _state.value
         val clamped = ratio.coerceIn(current.minZoom, current.maxZoom)
@@ -228,10 +262,35 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         controller.setZoom(clamped)
     }
 
+    /**
+     * Quick-zoom chip. The ultrawide chip is a *lens switch* on devices that hide the sensor
+     * behind another camera id, every other chip is a ratio on the main back lens — so the two are
+     * kept apart from [setZoom], which only ever moves the active lens.
+     */
+    fun selectZoomChip(ratio: Float) {
+        val current = _state.value
+        val ultrawide = current.ultrawideZoom
+        if (ultrawide != null && abs(ratio - ultrawide) < ZOOM_CHIP_TOLERANCE) {
+            if (!current.ultrawideActive) controller.useUltrawideLens()
+            return
+        }
+        if (current.ultrawideActive) {
+            controller.useMainLens(ratio)
+            return
+        }
+        setZoom(ratio)
+    }
+
     /** Multiplies the current zoom by [factor]; the range clamp happens in [setZoom]. */
     fun zoomBy(factor: Float) {
         if (!factor.isFinite() || factor <= 0f) return
-        setZoom(_state.value.zoom * factor)
+        val current = _state.value
+        if (current.ultrawideActive) {
+            // Nothing is wider than the ultrawide: pinching in hands over to the main sensor at 1x.
+            if (factor > 1f) controller.useMainLens(1f)
+            return
+        }
+        setZoom(current.zoom * factor)
     }
 
     fun selectPreset(preset: VideoPreset) {
@@ -326,6 +385,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         timerJob?.cancel()
+        orientationListener.disable()
         controller.shutdown()
         audioInput.release()
         super.onCleared()
@@ -342,6 +402,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private companion object {
         const val TIMER_INTERVAL_MS = 100L
         const val NOTICE_DURATION_MS = 3500L
+
+        /** How close the live ratio must be to a chip for it to count as selected. */
+        const val ZOOM_CHIP_TOLERANCE = 0.06f
     }
 }
 
