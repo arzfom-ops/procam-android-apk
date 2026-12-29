@@ -781,6 +781,8 @@ private fun ColorEnginePanel(
 private fun engineBadge(state: CameraUiState): String {
     if (state.pipeline == PreviewPipeline.DIRECT) return "GL OFF · surface langsung"
     val hardware = when {
+        // ACTION is pure software Gyro-EIS: every hardware stabiliser is deliberately off.
+        state.stabilization == StabilizationMode.ACTION -> "EIS-3D"
         // API 33 preview stabilization stabilises preview and recording together; the gyro layer
         // then only trims the residual (see StabilizerAssist).
         state.previewStabilizationAvailable && state.stabilization.usesGyroEis -> "PSTAB"

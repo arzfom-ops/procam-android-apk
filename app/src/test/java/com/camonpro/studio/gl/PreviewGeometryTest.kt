@@ -1,5 +1,6 @@
 package com.camonpro.studio.gl
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -356,65 +357,64 @@ class PreviewGeometryTest {
         assertNotMirrored()
     }
 
-    // ---------------------------------------------------------------- stabilisation crop
+    // ---------------------------------------------------------------- stabilisation warp
 
     @Test
-    fun `action crop absorbs more roll than smooth`() {
-        // 26% crop leaves room for ~18 degrees of roll, the 12% crop for ~7.4.
-        assertEquals(18.0f, PreviewGeometry.maxRollForCrop(1.26f), 0.2f)
-        assertEquals(7.4f, PreviewGeometry.maxRollForCrop(1.12f), 0.2f)
-        assertEquals(0f, PreviewGeometry.maxRollForCrop(1f), EPS)
+    fun `identity homography matches the plain crop matrix`() {
+        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, 0f, 0f, 0f, 1.12f)
+        val reference = mvp.copyOf()
+        PreviewGeometry.buildMvp(
+            mvp, 1f, 1f, 0, 0f, 0f, 0f, 1.12f,
+            eisHomography = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        )
+        assertArrayEquals("identity warp must be a no-op", reference, mvp, EPS)
     }
 
     @Test
-    fun `stabiliser offsets are clamped to the crop slack`() {
-        val offset = floatArrayOf(0f, 5f, -5f)
-        PreviewGeometry.clampStabilizerOffset(
-            offset,
-            cropZoom = 1.26f,
-            maxRollDeg = 4.5f,
-            maxPan = 0.08f
-        )
-        assertEquals(0.08f, offset[1], EPS)
-        assertEquals(-0.08f, offset[2], EPS)
-        assertCoversViewport(offset[0], offset[1], offset[2], zoom = 1.26f)
-
-        // The raw offsets would have exposed a black edge, so the clamp is what saves the frame.
-        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, 0f, 5f, -5f, 1.26f)
-        assertFalse("unclamped pan should leave the viewport", coversViewport())
+    fun `a perspective warp inside the crop still covers the viewport`() {
+        // A small 3D rotation expressed as a homography: ~4% horizontal shift plus shear, exactly
+        // what the quaternion correction looks like through the lens.
+        val warp = floatArrayOf(1f, 0.02f, 0.044f, -0.01f, 1f, -0.025f, 0.05f, 0.01f, 1f)
+        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, 0f, 0f, 0f, 1.26f, eisHomography = warp)
+        assertTrue("the 26% crop must hide the warp", coversViewportProjective())
     }
 
     @Test
-    fun `roll is clamped to what the crop can rotate`() {
-        val offset = floatArrayOf(45f, 0f, 0f)
-        PreviewGeometry.clampStabilizerOffset(
-            offset,
-            cropZoom = 1.26f,
-            maxRollDeg = 4.5f,
-            maxPan = 0.08f
-        )
-        assertEquals(4.5f, offset[0], EPS)
-        assertCoversViewport(offset[0], offset[1], offset[2], zoom = 1.26f)
+    fun `encoder warp turns with the picture`() {
+        val warp = floatArrayOf(1f, 0f, 0.1f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val turned = FloatArray(9)
+        PreviewGeometry.scaleHomography(warp, 1f, 1f, 90f, turned)
+        // A quarter turn of the picture sends a horizontal pan to the vertical axis, so a portrait
+        // clip is not corrected sideways inside the landscape recorder surface.
+        assertEquals(0f, turned[2], EPS)
+        assertEquals(-0.1f, turned[5], EPS)
 
-        // A profile that allows more roll than the crop can absorb is limited by the geometry.
-        val aggressive = floatArrayOf(45f, 0f, 0f)
-        PreviewGeometry.clampStabilizerOffset(aggressive, 1.12f, maxRollDeg = 45f, maxPan = 0.5f)
-        assertEquals(PreviewGeometry.maxRollForCrop(1.12f), aggressive[0], 0.01f)
-        assertCoversViewport(aggressive[0], aggressive[1], aggressive[2], zoom = 1.12f)
+        PreviewGeometry.scaleHomography(warp, 1f, 1f, 0f, turned)
+        assertArrayEquals(warp, turned, EPS)
     }
 
     @Test
-    fun `no crop means no stabilisation offset`() {
-        val offset = floatArrayOf(3f, 0.2f, 0.2f)
-        PreviewGeometry.clampStabilizerOffset(
-            offset,
-            cropZoom = 1f,
-            maxRollDeg = 4.5f,
-            maxPan = 0.08f
-        )
-        assertEquals(0f, offset[0], EPS)
-        assertEquals(0f, offset[1], EPS)
-        assertEquals(0f, offset[2], EPS)
+    fun `warp follows the anisotropic cover scale`() {
+        val warp = floatArrayOf(1f, 0f, 0.1f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val scaled = FloatArray(9)
+        PreviewGeometry.scaleHomography(warp, 2f, 1f, 0f, scaled)
+        // The quad is stretched 2x horizontally, so the same picture-space pan covers twice the
+        // surface distance.
+        assertEquals(0.2f, scaled[2], EPS)
+        assertEquals(0f, scaled[5], EPS)
+
+        val identity = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        PreviewGeometry.scaleHomography(identity, 2f, 0.5f, 90f, scaled)
+        assertArrayEquals(identity, scaled, EPS)
+    }
+
+    @Test
+    fun `an unclamped warp outside the crop would expose an edge`() {
+        // 20% pan: larger than the 12% crop of SMOOTH+, so the geometry alone cannot cover it.
+        // The stabiliser clamps its correction angle before this ever reaches the GPU.
+        val warp = floatArrayOf(1f, 0f, 0.20f, 0f, 1f, 0f, 0f, 0f, 1f)
+        PreviewGeometry.buildMvp(mvp, 1f, 1f, 0, 0f, 0f, 0f, 1.12f, eisHomography = warp)
+        assertFalse("an unclamped 20% pan must leave the viewport", coversViewportProjective())
     }
 
     // ---------------------------------------------------------------- helpers
@@ -531,6 +531,23 @@ class PreviewGeometryTest {
         var maxY = -Float.MAX_VALUE
         for (corner in CORNERS) {
             PreviewGeometry.transform(mvp, corner[0], corner[1], point)
+            minX = minOf(minX, point[0])
+            maxX = maxOf(maxX, point[0])
+            minY = minOf(minY, point[1])
+            maxY = maxOf(maxY, point[1])
+        }
+        return minX <= -1f + COVER_EPS && maxX >= 1f - COVER_EPS &&
+            minY <= -1f + COVER_EPS && maxY >= 1f - COVER_EPS
+    }
+
+    /** Same coverage check, but through the perspective divide of a homography warp. */
+    private fun coversViewportProjective(): Boolean {
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (corner in CORNERS) {
+            PreviewGeometry.transformProjective(mvp, corner[0], corner[1], point)
             minX = minOf(minX, point[0])
             maxX = maxOf(maxX, point[0])
             minY = minOf(minY, point[1])

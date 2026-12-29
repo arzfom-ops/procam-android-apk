@@ -1,10 +1,7 @@
 package com.camonpro.studio.gl
 
-import kotlin.math.abs
-import kotlin.math.asin
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
  * Orientation and cover-fit math for the Camera2 → GL preview, kept free of Android classes so it
@@ -100,44 +97,36 @@ internal object PreviewGeometry {
         frontFacing && mirrorFront
 
     /**
-     * Clamps `[rollDeg, panX, panY]` (see `GyroStabilizer.readOffset`) to the slack the digital
-     * crop leaves. The quad is scaled by [cropZoom], rotated by the roll and then translated, so
-     * the picture still covers NDC [-1, 1] only while
-     * `cropZoom · (|cos| + |sin|) ≥ 1 + |pan|`; anything larger would expose a black edge.
+     * `m = H · m`, where [h] is the row-major 3x3 perspective warp produced by
+     * `QuaternionMath.homography`.
+     *
+     * The quad has `z = 0`, so only the x, y and w rows of [m] take part: the warp's third row
+     * becomes the clip-space `w`, which is exactly what turns a flat quad into a homography warp
+     * of the image (the fragment's texture coordinates are interpolated with perspective
+     * correction). Collapsing the correction to a 2D shift + roll instead is what left the old
+     * pan/roll approximation with perspective wobble at wide angles.
      */
-    fun clampStabilizerOffset(
-        out: FloatArray,
-        cropZoom: Float,
-        maxRollDeg: Float,
-        maxPan: Float
-    ) {
-        if (cropZoom <= 1f) {
-            out.fill(0f)
-            return
+    fun preMultiplyHomography(m: FloatArray, h: FloatArray) {
+        for (column in 0 until 4) {
+            val base = column * 4
+            val x = m[base]
+            val y = m[base + 1]
+            val z = m[base + 2]
+            val w = m[base + 3]
+            m[base] = h[0] * x + h[1] * y + h[2] * w
+            m[base + 1] = h[3] * x + h[4] * y + h[5] * w
+            m[base + 2] = z
+            m[base + 3] = h[6] * x + h[7] * y + h[8] * w
         }
-        val rollLimit = minOf(maxRollDeg, maxRollForCrop(cropZoom))
-        val roll = out[0].coerceIn(-rollLimit, rollLimit)
-        val extent = abs(cos(Math.toRadians(roll.toDouble()))).toFloat() +
-            abs(sin(Math.toRadians(roll.toDouble()))).toFloat()
-        val panLimit = minOf(maxPan, cropZoom * extent - 1f).coerceAtLeast(0f)
-        out[0] = roll
-        out[1] = out[1].coerceIn(-panLimit, panLimit)
-        out[2] = out[2].coerceIn(-panLimit, panLimit)
-    }
-
-    /** Largest |roll| a crop of [cropZoom] can absorb: `cos θ + sin θ = cropZoom` below 45°. */
-    fun maxRollForCrop(cropZoom: Float): Float {
-        if (cropZoom <= 1f) return 0f
-        val ratio = (cropZoom / SQRT_2).coerceIn(0f, 1f)
-        return Math.toDegrees(asin(ratio.toDouble())).toFloat() - 45f
     }
 
     /**
-     * MVP = Rz(eisRoll) · T(eisPan) · S(zoom · cover · mirror) · Rz(-rotation).
+     * MVP = H · Rz(eisRoll) · T(eisPan) · S(zoom · cover · mirror) · Rz(-rotation).
      *
      * The sensor rotation is the right-most term, so it happens in the buffer's own frame, while
-     * the cover scale, the front-camera mirror (`baseX` < 0) and the gyro-EIS offsets stay in
-     * screen space.
+     * the cover scale, the front-camera mirror (`baseX` < 0) and the gyro-EIS warp stay in screen
+     * space. [eisHomography] is pre-multiplied last, so the perspective correction is applied to
+     * the frame as the viewer sees it.
      *
      * Pass `rotationDegrees = 0` when `SurfaceTexture.getTransformMatrix()` already delivers the
      * stream in display orientation (as on the TECNO CM7).
@@ -150,19 +139,93 @@ internal object PreviewGeometry {
         eisRollDegrees: Float,
         eisPanX: Float,
         eisPanY: Float,
-        zoom: Float
+        zoom: Float,
+        eisHomography: FloatArray? = null
     ) {
         setIdentity(out)
         if (eisRollDegrees != 0f) postRotateZ(out, eisRollDegrees)
         if (eisPanX != 0f || eisPanY != 0f) postTranslate(out, eisPanX, eisPanY)
         postScale(out, zoom * baseX, zoom * baseY)
         if (rotationDegrees != 0) postRotateZ(out, -rotationDegrees.toFloat())
+        if (eisHomography != null) preMultiplyHomography(out, eisHomography)
+    }
+
+    /**
+     * Expresses a content-space warp in the quad's surface frame: `out = L · h · L⁻¹` with
+     * `L = S(baseX, baseY) · Rz(-rotationDegrees)`.
+     *
+     * The gyro homography is calibrated in the picture's own normalised coordinates (it depends on
+     * the lens field of view), but the quad is then cover-scaled — anisotropically — and, for the
+     * encoder, turned inside the landscape recorder surface ([encoderQuadRotation]). Conjugating by
+     * `L` applies the same warp in surface space: the translation follows the mirror/rotation and
+     * a portrait clip is not corrected sideways. The uniform crop zoom cancels out of the
+     * conjugation, so it stays a plain `buildMvp` zoom.
+     */
+    fun scaleHomography(
+        h: FloatArray,
+        baseX: Float,
+        baseY: Float,
+        rotationDegrees: Float,
+        out: FloatArray
+    ) {
+        val angle = Math.toRadians(rotationDegrees.toDouble())
+        val c = cos(angle).toFloat()
+        val s = sin(angle).toFloat()
+        // L = S · Rz(-angle).
+        val l00 = baseX * c
+        val l01 = baseX * s
+        val l10 = -baseY * s
+        val l11 = baseY * c
+        val det = l00 * l11 - l01 * l10
+        val epsilon = 1e-6f
+        if (kotlin.math.abs(det) < epsilon) {
+            for (index in 0 until 9) out[index] = h[index]
+            return
+        }
+        // M = h · adj(L); adj(L) = [[l11, -l01], [-l10, l00]].
+        val m00 = h[0] * l11 - h[1] * l10
+        val m01 = -h[0] * l01 + h[1] * l00
+        val m02 = h[2] * det
+        val m10 = h[3] * l11 - h[4] * l10
+        val m11 = -h[3] * l01 + h[4] * l00
+        val m12 = h[5] * det
+        val m20 = h[6] * l11 - h[7] * l10
+        val m21 = -h[6] * l01 + h[7] * l00
+        val m22 = h[8] * det
+        // out = L · M, then re-normalise so the warp matrix is well scaled again.
+        val o0 = l00 * m00 + l01 * m10
+        val o1 = l00 * m01 + l01 * m11
+        val o2 = l00 * m02 + l01 * m12
+        val o3 = l10 * m00 + l11 * m10
+        val o4 = l10 * m01 + l11 * m11
+        val o5 = l10 * m02 + l11 * m12
+        val inverse = 1f / m22
+        out[0] = o0 * inverse
+        out[1] = o1 * inverse
+        out[2] = o2 * inverse
+        out[3] = o3 * inverse
+        out[4] = o4 * inverse
+        out[5] = o5 * inverse
+        out[6] = m20 * inverse
+        out[7] = m21 * inverse
+        out[8] = 1f
     }
 
     /** Maps a quad vertex (NDC, z = 0) through [matrix]; used by the unit tests. */
     fun transform(matrix: FloatArray, x: Float, y: Float, out: FloatArray) {
         out[0] = matrix[0] * x + matrix[4] * y + matrix[12]
         out[1] = matrix[1] * x + matrix[5] * y + matrix[13]
+    }
+
+    /**
+     * Like [transform] but with the perspective divide, i.e. what the rasteriser does with an
+     * `eisHomography` in the matrix. A non-positive or near-zero `w` collapses to the origin.
+     */
+    fun transformProjective(matrix: FloatArray, x: Float, y: Float, out: FloatArray) {
+        val w = matrix[3] * x + matrix[7] * y + matrix[15]
+        val inverse = if (kotlin.math.abs(w) < 1e-6f) 0f else 1f / w
+        out[0] = (matrix[0] * x + matrix[4] * y + matrix[12]) * inverse
+        out[1] = (matrix[1] * x + matrix[5] * y + matrix[13]) * inverse
     }
 
     private fun setIdentity(m: FloatArray) {
@@ -202,7 +265,4 @@ internal object PreviewGeometry {
     }
 
     private const val DEFAULT_ASPECT = 16f / 9f
-
-    /** Diagonal of a unit square: `cos 45° = sin 45°`, the largest roll a crop can absorb. */
-    private val SQRT_2 = sqrt(2f)
 }
