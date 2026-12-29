@@ -38,8 +38,22 @@ object ColorShaders {
         uniform float uSkinProtect;
         uniform float uHighlightSoftness;
         uniform float uShadowDepth;
+        uniform float uToneMap;
 
         const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+        // Slope the HDR curve keeps at black; the shoulder keeps 1 / (1 + HDR_SHOULDER) of it at
+        // white, which is what protects the highlights.
+        const float HDR_SHOULDER = 1.4;
+
+        // Normalised Reinhard: monotone, f(0) = 0, f(1) = 1, so white stays white while the toe
+        // is lifted (slope 1 + HDR_SHOULDER) and the shoulder compressed (1 / (1 + HDR_SHOULDER)).
+        // One divide per pixel and no exp/log, so the HDR look runs on the same RGBA8 path as every
+        // other profile — 4K30 included — without 10-bit EGL or HEVC.
+        vec3 toneMap(vec3 color, float strength) {
+            vec3 mapped = color * (1.0 + HDR_SHOULDER) / (vec3(1.0) + color * HDR_SHOULDER);
+            return mix(color, mapped, strength);
+        }
 
         // Soft shoulder: compresses everything above 0.72 with a slope that flattens
         // progressively, which is what stops clipped highlights from looking digital.
@@ -53,6 +67,7 @@ object ColorShaders {
         void main() {
             vec3 color = max(texture2D(uTexture, vTexCoord).rgb, vec3(0.0));
             color *= uWhiteBalance;
+            color = toneMap(color, uToneMap);
 
             float luma = dot(color, LUMA);
             // Approximate skin mask: red-dominant mid tones.

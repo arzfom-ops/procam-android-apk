@@ -32,6 +32,7 @@ import android.view.WindowManager
 import com.camonpro.studio.audio.AudioRouting
 import com.camonpro.studio.gl.CameraGlRenderer
 import com.camonpro.studio.gl.ColorProfile
+import com.camonpro.studio.gl.PreviewGeometry
 import com.camonpro.studio.storage.MediaStoreSaver
 import kotlin.math.log10
 import kotlin.math.roundToInt
@@ -767,7 +768,7 @@ class Camera2Controller(
     /**
      * Feeds the sensor orientation, the current display rotation and the lens facing to the GL
      * renderer. Preview frames are rotated upright and mirrored for the front lens there; encoder
-     * frames keep the sensor orientation and rely on `setOrientationHint()`.
+     * frames counter-rotate that upright picture so `setOrientationHint()` lands it upright.
      */
     private fun applyGlOrientation(renderer: CameraGlRenderer) {
         val caps = capabilities ?: return
@@ -1398,14 +1399,18 @@ class Camera2Controller(
         notifyMain { listener.onPreviewLayout(previewSize, aspect) }
     }
 
+    /**
+     * Rotation handed to `MediaRecorder.setOrientationHint()` and to
+     * `CaptureRequest.JPEG_ORIENTATION`. Same `PreviewGeometry` helper the GL renderer uses, so the
+     * file's metadata and the frames it describes cannot drift apart.
+     */
     private fun jpegOrientation(): Int {
         val caps = capabilities ?: return 90
-        val rotation = displayRotationDegrees()
-        return if (caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (caps.sensorOrientation + rotation) % 360
-        } else {
-            (caps.sensorOrientation - rotation + 360) % 360
-        }
+        return PreviewGeometry.rotationDegrees(
+            sensorOrientation = caps.sensorOrientation,
+            displayRotationDegrees = displayRotationDegrees(),
+            frontFacing = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+        )
     }
 
     private fun displayRotationDegrees(): Int {

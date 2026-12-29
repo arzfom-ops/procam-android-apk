@@ -112,10 +112,12 @@ buffer JPEG/MP4 tidak disentuh sehingga file tersimpan tidak terbalik.
 
 **Color science.** Satu program GLSL (`ColorShaders`) dipakai untuk semua profil; perubahan profil
 hanya mengganti uniform (`uContrast`, `uSaturation`, `uLift`, `uGain`, `uWhiteBalance`,
-`uSkinProtect`, `uHighlightSoftness`, `uShadowDepth`) sehingga tidak ada recompile. `NATURAL`
-menekan kesan digital dengan *soft shoulder* di atas 0.72 luma, `IPHONE_RICH` menaikkan kontras
-namun melindungi hue kulit, `WARM` memberi trim white balance keemasan, `FLAT_LOG` menurunkan
-kontras/saturasi dan mengangkat black level.
+`uSkinProtect`, `uHighlightSoftness`, `uShadowDepth`, `uToneMap`) sehingga tidak ada recompile.
+`NATURAL` menekan kesan digital dengan *soft shoulder* di atas 0.72 luma, `IPHONE_RICH` menaikkan
+kontras/gain agar putih bersih dan warna pop namun tetap melindungi hue kulit, `CINEMATIC` memberi
+kontras dalam dengan saturasi terkendali dan hangat halus, `HDR` memakai tone-mapping real-time
+(lihat 3e), `WARM` memberi trim white balance keemasan, `FLAT_LOG` menurunkan kontras/saturasi dan
+mengangkat black level.
 
 **Hybrid stabilization.**
 
@@ -133,7 +135,7 @@ kontras/saturasi dan mengangkat black level.
   dengan ISO setara (kecerahan dipertahankan), lalu dilepas lagi tiap ~4 detik agar AE bisa
   menyesuaikan.
 
-**UI.** `CameraScreen` menampilkan chip profil warna (`NATURAL`/`RICH`/`WARM`/`LOG`) dan toggle
+**UI.** `CameraScreen` menampilkan chip profil warna (`NATURAL`/`RICH`/`CINEMA`/`HDR`/`WARM`/`LOG`) dan toggle
 `OFF`/`OIS`/`SMOOTH+` di atas bar kontrol, plus badge `GL · <profil> · OIS+EIS 12%` yang berubah
 jadi `GL OFF · surface langsung` saat fallback. Grid 3x3, horizon level, audio meter, dan panel PRO
 tidak berubah; horizon overlay memakai registrasi rotation-vector sendiri sehingga tidak bentrok
@@ -153,10 +155,15 @@ rotasi, di ruang layar — konvensi yang sama dengan `Camera.setDisplayOrientati
 `CameraGlRenderer` menyusun `MVP = Rz(EIS roll) · T(pan) · S(cover, mirror) · Rz(-rotasi)`:
 `SurfaceTexture.getTransformMatrix()` tetap menjadi `uTexMatrix` (tidak ada flip Y tambahan —
 kuad memakai konvensi OpenGL standar dengan `v = 0` di baris bawah gambar), sedangkan rotasi ada
-di suku paling kanan sehingga terjadi di frame buffer sensor. Encoder **tidak** dirotasi dan
-**tidak** dimirror: frame ditulis dalam orientasi sensor dan
+di suku paling kanan sehingga terjadi di frame buffer sensor. Encoder **tidak** dimirror: frame
+ditulis ke permukaan rekaman berukuran landscape (MediaTek 4K hanya stabil di ukuran itu) dan
 `MediaRecorder.setOrientationHint()` (dihitung ulang saat `startRecording()`) yang memutar file saat
-diputar, baik di jalur GL maupun DIRECT.
+diputar, baik di jalur GL maupun DIRECT. Rekaman portrait memutar balik kuad seperempat putaran di
+`composeEncoderMatrix()` (`PreviewGeometry.encoderQuadRotation()` = `360 - hint` untuk hint 90/270)
+dan memakai cover-fit rasio kebalikannya (`PreviewGeometry.encoderScale()`), sehingga gambar tegak
+mengisi frame landscape tanpa tertarik dan kembali tegak setelah hint diputar player. Rekaman
+landscape (hint 0/180) tidak menambah rotasi. Vektor pan gyro-EIS ikut diputar dengan sudut yang
+sama agar koreksi tidak bekerja ke arah yang salah.
 
 **2. Durasi rekaman & `MediaRecorder.stop()`.** `EncoderClock` memberi setiap frame encoder
 timestamp **absolut `System.nanoTime()`** (CLOCK_MONOTONIC), selalu naik minimal 1 µs.
@@ -190,6 +197,39 @@ dikunci lebih dulu: `startPrecapture()` mengirim `CONTROL_AF_TRIGGER_START` +
 `CONTROL_AE_PRECAPTURE_TRIGGER_START` dan baru memanggil `capture()` setelah
 `CONTROL_AF_STATE_FOCUSED_LOCKED`/`NOT_FOCUSED_LOCKED` atau timeout 1,5 detik. Fast-shutter hint
 di-reset sebelum memotret agar AE tidak dalam keadaan terkunci.
+
+## 3e. Fase 3.6 — Orientasi Rekaman & Profil Warna Baru
+
+**1. Rekaman portrait tidak lagi miring/tertarik.** `SurfaceTexture.getTransformMatrix()` di CM7
+sudah mengantar gambar tegak, jadi preview memakai `rotationDegrees = 0`; frame encoder yang
+sebelumnya menyalin gambar tegak itu apa adanya ke permukaan rekaman landscape (1920x1080 /
+3840x2160) tampil miring 90° dan tertarik, lalu `setOrientationHint()` memutarnya sekali lagi.
+`composeEncoderMatrix()` sekarang menyelaraskan diri dengan hint tersebut:
+
+* hint portrait (90/270) — kuad diputar balik seperempat putaran
+  (`PreviewGeometry.encoderQuadRotation()` = `360 - hint`) dan cover-fit memakai rasio kebalikannya
+  (`PreviewGeometry.encoderScale()`), sehingga gambar tegak mengisi frame landscape tanpa
+  distorsi dan player memulangkannya ke tegak;
+* hint landscape (0/180) — tanpa rotasi tambahan, hanya cover-fit;
+* ukuran `MediaRecorder` tetap landscape karena encoder hardware MediaTek 4K hanya stabil di sana;
+* keluaran encoder tetap tidak dimirror untuk kamera depan maupun belakang.
+
+`Camera2Controller.jpegOrientation()` kini memakai `PreviewGeometry.rotationDegrees()` yang sama
+dengan renderer, jadi metadata dan isi frame tidak bisa berbeda. Vektor pan gyro-EIS diputar dengan
+sudut yang sama di `composeMatrix()` agar koreksi tidak bekerja ke arah yang salah. Perilaku ini
+dikunci unit test di `PreviewGeometryTest` (portrait, reverse portrait, landscape, sensor 4:3, dan
+kamera depan).
+
+**2. Profil warna.** `RICH` dinaikkan (`gain` 1.05, `lift` 0.006, `shadowDepth` -0.008,
+`highlightSoftness` 0.4) supaya tidak lagi redup/kelabu di dalam ruangan. `CINEMATIC` baru:
+kontras 1.22, saturasi 0.94, hangat 0.18, shoulder 0.3 untuk roll-off highlight yang halus. `HDR`
+baru memakai `uToneMap`: kurva Reinhard ternormalisasi `x·(1+a)/(1+a·x)` dengan `a = 1.4` yang
+mengangkat toe (slope 2.4 di hitam) dan mengompresi shoulder (slope 0.42 di putih) — satu operasi
+bagi per piksel, tanpa `exp`/`log` dan tanpa EGL 10-bit/HEVC, sehingga tetap jalan di 4K30 pada
+jalur RGBA8 yang sama. Semua profil hanya mengganti uniform, jadi preview dan rekaman memakai look
+yang identik dan tidak ada recompile shader saat berganti profil. Chip profil dibuat dari
+`ColorProfile.entries` di dalam `Row` yang bisa di-scroll horizontal, sehingga enam preset tetap
+muat di layar sempit.
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 
