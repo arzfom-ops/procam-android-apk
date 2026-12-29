@@ -7,7 +7,8 @@ Product requirements live in `PRD.md`, architecture in `DOCUMENTATION.md`, priva
 `SECURITY.md`. Phase 1 = camera foundation + APK CI (done); Phase 2 = external USB audio routing,
 audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + hybrid
 OIS/gyro-EIS (done); Phase 3.5 = orientation/duration/aspect-ratio/photo-quality fixes from field
-testing (done). Next in the PRD: GPU-graded JPEG/RAW capture.
+testing (done); Phase 3.6 = encoder orientation for recordings + `CINEMATIC`/`HDR` color profiles
+(done). Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -88,6 +89,16 @@ artifact `procam-debug-apk`.
 - Front-camera mirroring now happens in the GL matrix (preview EGL surface only); the encoder
   surface is never mirrored so saved videos stay readable. The TextureView fallback still uses
   `scaleX = -cover`.
+- Colour profiles are pure uniform values (`ColorProfile` → `ColorGrade`) on one GLSL program, so
+  switching never recompiles a shader and the encoder is graded with exactly the same look as the
+  preview. `HDR` adds the `uToneMap` uniform: a normalised Reinhard curve
+  (`x·(1+a)/(1+a·x)`, a = 1.4) that lifts the toe and compresses the shoulder with one divide per
+  pixel — deliberately no exp/log and no 10-bit EGL/HEVC, so it holds 4K30. Adding a profile only
+  needs an enum entry; the chip row is generated from `ColorProfile.entries` and scrolls
+  horizontally.
+- `ColorShaders.shoulder()` returns `mix(color, rolled, strength)` and `rolled` collapses to the
+  0.72 knee below the knee, so `highlightSoftness` raises the black level as well as compressing
+  highlights. Tune profiles knowing it also flattens shadows.
 - Photos (JPEG) are still captured straight from the ImageReader without the shader — GPU-graded
   stills are a follow-up, do not assume `colorProfile` affects `takePhoto()`.
 - Orientation (Phase 3.5): `PreviewGeometry.rotationDegrees()` is the single source of truth —
@@ -95,9 +106,17 @@ artifact `procam-debug-apk`.
   space). `CameraGlRenderer` builds `MVP = Rz(EIS) · T · S(cover, mirror) · Rz(-rotation)`; the
   rotation must stay right-most. `Camera2Controller.applyGlOrientation()` pushes sensor/display/
   facing into the renderer on open, on `surfaceChanged` and before `startRecording()`.
-- The GL **encoder** surface is never rotated or mirrored: frames stay in sensor orientation and
-  `MediaRecorder.setOrientationHint()` rotates the file. Rotating inside the landscape encoder
-  surface would letterbox the video.
+- The GL **encoder** surface keeps landscape dimensions (MediaTek's 4K encoder is only stable
+  there) and is never mirrored. The upright OES texture is counter-rotated inside it:
+  `PreviewGeometry.encoderQuadRotation()` returns `360 - hint` for a portrait
+  `setOrientationHint()` (90/270) and 0 for landscape (0/180), and
+  `PreviewGeometry.encoderScale()` cover-fits the *reciprocal* aspect after that quarter turn, so
+  the picture fills the frame without stretching and the player's hint turn lands it upright.
+  Without the counter-rotation a portrait clip plays back rotated 90° and squashed. The EIS pan
+  vector is turned by the same angle in `composeMatrix()` or the correction would act sideways.
+- `Camera2Controller.jpegOrientation()` and the renderer both go through
+  `PreviewGeometry.rotationDegrees()`, so `setOrientationHint()` and the encoder matrix cannot
+  drift apart.
 - `CameraGlRenderer` quad uses standard OpenGL texcoords (`v = 0` = bottom, `v = 1` = top) plus
   `getTransformMatrix()` as `uTexMatrix`; never pre-flip V in the quad and never add a Y flip in
   `ColorShaders` — either one double-flips the image and turns the preview upside down.

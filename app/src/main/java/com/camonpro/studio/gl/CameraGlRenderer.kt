@@ -108,6 +108,7 @@ class CameraGlRenderer(private val listener: Listener) {
     private var uSkinProtect = -1
     private var uHighlightSoftness = -1
     private var uShadowDepth = -1
+    private var uToneMap = -1
 
     private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
@@ -477,6 +478,7 @@ class CameraGlRenderer(private val listener: Listener) {
         uSkinProtect = GLES20.glGetUniformLocation(program, "uSkinProtect")
         uHighlightSoftness = GLES20.glGetUniformLocation(program, "uHighlightSoftness")
         uShadowDepth = GLES20.glGetUniformLocation(program, "uShadowDepth")
+        uToneMap = GLES20.glGetUniformLocation(program, "uToneMap")
         GLES20.glUniform1i(uTexture, 0)
     }
 
@@ -742,6 +744,7 @@ class CameraGlRenderer(private val listener: Listener) {
         GLES20.glUniform1f(uSkinProtect, grade.skinProtect)
         GLES20.glUniform1f(uHighlightSoftness, grade.highlightSoftness)
         GLES20.glUniform1f(uShadowDepth, grade.shadowDepth)
+        GLES20.glUniform1f(uToneMap, grade.toneMap)
 
         buffer.position(0)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, buffer)

@@ -11,6 +11,8 @@ package com.camonpro.studio.gl
  * @param skinProtect `0..1` hue-selective guard that keeps faces away from contrast/saturation.
  * @param highlightSoftness `0..1` soft-knee shoulder applied above ~0.72 luma.
  * @param shadowDepth negative values deepen shadows, positive values lift them.
+ * @param toneMap `0..1` blend towards the real-time HDR tone-map curve (see `ColorShaders`), which
+ *   lifts the toe and compresses the shoulder before the contrast stage. 0 leaves the frame alone.
  */
 data class ColorGrade(
     val contrast: Float = 1f,
@@ -20,7 +22,8 @@ data class ColorGrade(
     val warmth: Float = 0f,
     val skinProtect: Float = 0f,
     val highlightSoftness: Float = 0f,
-    val shadowDepth: Float = 0f
+    val shadowDepth: Float = 0f,
+    val toneMap: Float = 0f
 )
 
 /**
@@ -52,16 +55,47 @@ enum class ColorProfile(
     IPHONE_RICH(
         label = "iPhone Rich",
         chipLabel = "RICH",
-        description = "Kontras kaya, bayangan sedikit dalam, warna kulit tetap dijaga",
+        description = "Kontras kaya, warna pop, putih bersih — highlight tetap aman",
         grade = ColorGrade(
-            contrast = 1.14f,
-            saturation = 1.07f,
-            lift = 0f,
-            gain = 1.0f,
-            warmth = 0.25f,
+            contrast = 1.12f,
+            saturation = 1.08f,
+            lift = 0.006f,
+            gain = 1.05f,
+            warmth = 0.22f,
             skinProtect = 1.0f,
+            highlightSoftness = 0.4f,
+            shadowDepth = -0.008f
+        )
+    ),
+    CINEMATIC(
+        label = "Cinematic",
+        chipLabel = "CINEMA",
+        description = "Look filmis: kontras dalam, saturasi terkendali, hangat halus",
+        grade = ColorGrade(
+            contrast = 1.22f,
+            saturation = 0.94f,
+            lift = 0.004f,
+            gain = 0.99f,
+            warmth = 0.18f,
+            skinProtect = 0.8f,
             highlightSoftness = 0.3f,
-            shadowDepth = -0.018f
+            shadowDepth = -0.022f
+        )
+    ),
+    HDR(
+        label = "HDR",
+        chipLabel = "HDR",
+        description = "Tone-mapping real-time: shadow terangkat, highlight aman, warna hidup",
+        grade = ColorGrade(
+            contrast = 1.08f,
+            saturation = 1.08f,
+            lift = 0f,
+            gain = 1f,
+            warmth = 0.06f,
+            skinProtect = 0.5f,
+            highlightSoftness = 0.2f,
+            shadowDepth = 0f,
+            toneMap = 1f
         )
     ),
     WARM(
