@@ -97,6 +97,14 @@ class CameraGlRenderer(private val listener: Listener) {
     @Volatile
     private var stabilizationMode: StabilizationMode = StabilizationMode.OIS
 
+    /**
+     * True while the hidden ultrawide sensor is the active lens: the shader then runs its
+     * contrast-adaptive sharpen, the stronger shadow denoise and the micro-contrast match, so the
+     * `0.6x` feed looks like the `1x` one instead of soft and grainy.
+     */
+    @Volatile
+    private var ultrawideEnhance = false
+
     // ------------------------------------------------------------ GL thread only
 
     private var program = 0
@@ -119,6 +127,7 @@ class CameraGlRenderer(private val listener: Listener) {
     private var uToneMap = -1
     private var uVignette = -1
     private var uDenoise = -1
+    private var uIsUltrawide = -1
     private var uTexelX = -1
     private var uTexelY = -1
 
@@ -253,6 +262,15 @@ class CameraGlRenderer(private val listener: Listener) {
         this.stabilizer = stabilizer
         this.stabilizationMode = mode
         eisEnabled = enabled && stabilizer != null
+    }
+
+    /**
+     * Turns the ultrawide image enhancement on for the hidden ultrawide lens and off again for the
+     * main one. Read once per frame on the GL thread, so switching lenses never recompiles the
+     * shader; the extra taps only exist while this is on.
+     */
+    fun setUltrawideEnhance(enabled: Boolean) {
+        ultrawideEnhance = enabled
     }
 
     // ------------------------------------------------------------ surfaces
@@ -512,6 +530,7 @@ class CameraGlRenderer(private val listener: Listener) {
         uToneMap = GLES20.glGetUniformLocation(program, "uToneMap")
         uVignette = GLES20.glGetUniformLocation(program, "uVignette")
         uDenoise = GLES20.glGetUniformLocation(program, "uDenoise")
+        uIsUltrawide = GLES20.glGetUniformLocation(program, "uIsUltrawide")
         uTexelX = GLES20.glGetUniformLocation(program, "uTexelX")
         uTexelY = GLES20.glGetUniformLocation(program, "uTexelY")
         GLES20.glUniform1i(uTexture, 0)
@@ -786,7 +805,8 @@ class CameraGlRenderer(private val listener: Listener) {
     /**
      * Field of view of the upright picture, expressed as the tangents of the half angles. The
      * homography is FOV-scaled, so it needs the lens geometry rather than a fixed constant; the
-     * 65° figure describes the long side and the short side follows from the aspect.
+     * 65° figure describes the long side and the short side follows from the aspect
+     * ([PreviewGeometry.tanHalfFov] keeps that rule in one place, shared with the offline pass).
      */
     private fun updateFieldOfView() {
         if (inputWidth <= 0 || inputHeight <= 0) return
@@ -796,13 +816,9 @@ class CameraGlRenderer(private val listener: Listener) {
             frontFacing = frontFacing
         )
         val aspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
-        if (aspect >= 1f) {
-            tanHalfFovX = DEFAULT_TAN_HALF_FOV
-            tanHalfFovY = DEFAULT_TAN_HALF_FOV / aspect
-        } else {
-            tanHalfFovX = DEFAULT_TAN_HALF_FOV * aspect
-            tanHalfFovY = DEFAULT_TAN_HALF_FOV
-        }
+        val fov = PreviewGeometry.tanHalfFov(aspect)
+        tanHalfFovX = fov[0]
+        tanHalfFovY = fov[1]
     }
 
     /**
@@ -844,6 +860,7 @@ class CameraGlRenderer(private val listener: Listener) {
         GLES20.glUniform1f(uToneMap, grade.toneMap)
         GLES20.glUniform1f(uVignette, grade.vignette)
         GLES20.glUniform1f(uDenoise, grade.denoise)
+        GLES20.glUniform1f(uIsUltrawide, if (ultrawideEnhance) 1f else 0f)
         GLES20.glUniform2f(uTexelX, texelX[0], texelX[1])
         GLES20.glUniform2f(uTexelY, texelY[0], texelY[1])
 
@@ -873,6 +890,6 @@ class CameraGlRenderer(private val listener: Listener) {
         const val SHUTDOWN_TIMEOUT_MS = 800L
 
         /** Tangent of half of the ~65° long-side field of view of the CM7 lens. */
-        const val DEFAULT_TAN_HALF_FOV = 0.637f
+        const val DEFAULT_TAN_HALF_FOV = PreviewGeometry.DEFAULT_TAN_HALF_LONG_SIDE
     }
 }
