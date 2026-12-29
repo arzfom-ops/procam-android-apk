@@ -16,6 +16,8 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Zero-copy Camera2 → GPU → {preview, encoder} pipeline.
@@ -26,8 +28,9 @@ import java.util.concurrent.TimeUnit
  * 1. the preview window surface (`SurfaceView`), rotated upright for the current display
  *    (`sensorOrientation - displayRotation`), cover-fitted, mirrored for the front camera and
  *    cropped/rotated by the gyro-EIS matrix;
- * 2. the `MediaRecorder` input surface while recording, in sensor orientation and never mirrored,
- *    so the saved file stays readable and `setOrientationHint()` can rotate it at playback time.
+ * 2. the `MediaRecorder` input surface while recording, never mirrored. The upright picture is
+ *    counter-rotated inside the landscape recorder surface so it fills it without stretching and
+ *    `setOrientationHint()` brings it upright at playback (see [composeEncoderMatrix]).
  *    Encoder frames are timestamped with `System.nanoTime()`, the absolute monotonic clock the
  *    muxer stamps its audio track (and the real-time 700 ms initial delay) with; a 0-based video
  *    track makes `MediaRecorder.stop()` fail (see [EncoderClock]).
@@ -205,8 +208,8 @@ class CameraGlRenderer(private val listener: Listener) {
      * Geometry of the current camera/screen pair, taken from
      * `CameraCharacteristics.SENSOR_ORIENTATION` and the display rotation. The preview is rotated
      * by `sensorOrientation - displayRotation` (front: `sensorOrientation + displayRotation`) and
-     * mirrored horizontally; the encoder output stays in sensor orientation and relies on
-     * `MediaRecorder.setOrientationHint()` instead.
+     * mirrored horizontally. The same value is what `Camera2Controller` hands to
+     * `MediaRecorder.setOrientationHint()`, so the encoder matrix can counter-rotate against it.
      */
     fun setOrientation(sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean) {
         this.sensorOrientation = sensorOrientation
@@ -654,17 +657,32 @@ class CameraGlRenderer(private val listener: Listener) {
     }
 
     /**
-     * Encoder frames keep the sensor orientation: rotating them inside the landscape encoder
-     * surface would letterbox the picture. `MediaRecorder.setOrientationHint()` carries the
-     * rotation instead, and the file stays readable when mirrored previews are on screen. The
-     * cover-fit only kicks in if the preview buffer and the recorder disagree on the aspect.
+     * Encoder frames must survive the gallery player's `MediaRecorder.setOrientationHint()` turn,
+     * and they must not be stretched across the landscape recorder surface. The OES texture is
+     * already upright (see [composePreviewMatrix]), so a portrait recording counter-rotates the
+     * quad a quarter turn and cover-fits the reciprocal aspect; the upright picture then fills the
+     * landscape surface proportionally and the player's turn lands it upright. A landscape
+     * recording keeps the frame as it is and only cover-fits it. The encoder output is never
+     * mirrored, for either lens, so saved files stay readable.
      */
     private fun composeEncoderMatrix(out: FloatArray) {
-        val inputAspect = if (inputHeight > 0) inputWidth.toFloat() / inputHeight else 16f / 9f
+        // Same value Camera2Controller hands to setOrientationHint(): sensor ±/∓ display.
+        val rotation = PreviewGeometry.rotationDegrees(
+            sensorOrientation = sensorOrientation,
+            displayRotationDegrees = displayRotationDegrees,
+            frontFacing = frontFacing
+        )
+        val quarterTurn = rotation % 180 == 90
+        val rotatedAspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
         val encoderAspect =
-            if (encoderHeight > 0) encoderWidth.toFloat() / encoderHeight else inputAspect
-        val scale = PreviewGeometry.coverScale(inputAspect, encoderAspect)
-        composeMatrix(out, scale[0], scale[1], 0)
+            if (encoderHeight > 0) encoderWidth.toFloat() / encoderHeight else rotatedAspect
+        val scale = PreviewGeometry.encoderScale(rotatedAspect, encoderAspect, quarterTurn)
+        composeMatrix(
+            out = out,
+            baseX = scale[0],
+            baseY = scale[1],
+            rotationDegrees = PreviewGeometry.encoderQuadRotation(rotation)
+        )
     }
 
     /** M = [EIS roll/pan] · cover/mirror scale · sensor rotation (see [PreviewGeometry]). */
@@ -679,6 +697,17 @@ class CameraGlRenderer(private val listener: Listener) {
                 panX = -offsetBuffer[1]
                 panY = -offsetBuffer[2]
             }
+        }
+        if (rotationDegrees != 0 && (panX != 0f || panY != 0f)) {
+            // The gyro offsets are device-space; when the quad is turned inside the frame the pan
+            // vector has to turn with it, or vertical shake would be corrected sideways.
+            val radians = Math.toRadians(-rotationDegrees.toDouble())
+            val c = cos(radians).toFloat()
+            val s = sin(radians).toFloat()
+            val turnedX = c * panX - s * panY
+            val turnedY = s * panX + c * panY
+            panX = turnedX
+            panY = turnedY
         }
         PreviewGeometry.buildMvp(
             out = out,

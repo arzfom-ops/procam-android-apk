@@ -55,6 +55,31 @@ internal object PreviewGeometry {
     }
 
     /**
+     * Vertex rotation (clockwise degrees, the same convention as [buildMvp]) that counter-rotates
+     * the upright texture inside the landscape `MediaRecorder` surface.
+     *
+     * Encoder frames are stored so `MediaRecorder.setOrientationHint(hint)` can turn them upright
+     * at playback. A portrait hint (90/270) makes the player apply a clockwise quarter turn, so the
+     * stored frame must already hold the picture a quarter turn counter-clockwise; a landscape hint
+     * (0/180) keeps the frame as it is.
+     */
+    fun encoderQuadRotation(hintDegrees: Int): Int {
+        val hint = ((hintDegrees % 360) + 360) % 360
+        return if (hint % 180 == 90) (360 - hint) % 360 else 0
+    }
+
+    /**
+     * Cover-fit scale for the encoder quad. [buildMvp] applies it in screen space, after the
+     * counter-rotation, so a quarter turn means the picture's true aspect is the reciprocal of
+     * [rotatedAspect]. Fitting that aspect is what keeps a portrait picture from being stretched
+     * across the landscape recorder surface while still filling it edge to edge.
+     */
+    fun encoderScale(rotatedAspect: Float, encoderAspect: Float, quarterTurn: Boolean): FloatArray {
+        if (rotatedAspect <= 0f || encoderAspect <= 0f) return floatArrayOf(1f, 1f)
+        return coverScale(if (quarterTurn) 1f / rotatedAspect else rotatedAspect, encoderAspect)
+    }
+
+    /**
      * MVP = Rz(eisRoll) · T(eisPan) · S(zoom · cover · mirror) · Rz(-rotation).
      *
      * The sensor rotation is the right-most term, so it happens in the buffer's own frame, while
