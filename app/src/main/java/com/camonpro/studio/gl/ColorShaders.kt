@@ -16,10 +16,14 @@ object ColorShaders {
         attribute vec2 aPosition;
         attribute vec2 aTexCoord;
         varying vec2 vTexCoord;
+        varying vec2 vScreen;
 
         void main() {
             gl_Position = uMvp * vec4(aPosition, 0.0, 1.0);
             vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            // Quad NDC, i.e. frame space: the vignette must follow the frame, not the (possibly
+            // rotated) sensor texture.
+            vScreen = aPosition;
         }
     """
 
@@ -28,6 +32,7 @@ object ColorShaders {
         precision mediump float;
 
         varying vec2 vTexCoord;
+        varying vec2 vScreen;
 
         uniform samplerExternalOES uTexture;
         uniform float uContrast;
@@ -39,6 +44,7 @@ object ColorShaders {
         uniform float uHighlightSoftness;
         uniform float uShadowDepth;
         uniform float uToneMap;
+        uniform float uVignette;
 
         const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
@@ -84,6 +90,12 @@ object ColorShaders {
             float postLuma = dot(max(color, vec3(0.0)), LUMA);
             color = mix(vec3(postLuma), color, uSaturation * (1.0 - 0.25 * skin));
             color = color * uGain + vec3(uLift);
+
+            // Classic edge vignette: 0 leaves the frame alone, 1 darkens the corners by ~35 %.
+            // Measured in frame space so a rotated sensor buffer still gets an even falloff.
+            float radius = length(vScreen) * 0.70710678;
+            color *= 1.0 - uVignette * 0.35 * smoothstep(0.45, 1.0, radius);
+
             gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
         }
     """

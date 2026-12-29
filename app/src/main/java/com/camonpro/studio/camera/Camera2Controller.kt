@@ -73,6 +73,12 @@ class Camera2Controller(
         /** Pipeline/stabilisation actually running; also fired after a GL fallback. */
         fun onEngineState(pipeline: PreviewPipeline, stabilization: StabilizationMode) = Unit
 
+        /**
+         * Effective zoom after a lens switch or a clamp. The ultrawide lens reports its own ratio,
+         * so the chips must show what the controller actually applied instead of what was tapped.
+         */
+        fun onZoomChanged(ratio: Float) = Unit
+
         /** OpenGL is unavailable — the UI must swap back to the TextureView preview. */
         fun onGlFallback(message: String) = Unit
     }
@@ -111,6 +117,27 @@ class Camera2Controller(
 
     /** Zoom ratio requested by the UI; always clamped through [CameraCapabilities.clampZoom]. */
     private var zoomRatio = 1f
+
+    /** Ratio to apply once the camera being opened is ready (used when returning to the main lens). */
+    private var pendingZoomRatio: Float? = null
+
+    /**
+     * Hidden ultrawide sensor, probed once on the camera thread. Read from the main thread by the
+     * view model, hence volatile; null when the OEM exposes no extra camera id.
+     */
+    @Volatile
+    var ultrawideLens: UltrawideLens? = null
+        private set
+
+    private var ultrawideProbed = false
+
+    /**
+     * Physical device rotation for capture (`Surface.ROTATION_*` degrees). The UI is locked to
+     * portrait, so this is the only source of truth for photo/video orientation;
+     * [DeviceOrientation.UNKNOWN] falls back to the display rotation.
+     */
+    @Volatile
+    private var deviceRotationDegrees = DeviceOrientation.UNKNOWN
 
     private var photoReader: ImageReader? = null
     private var capturingPhoto = false
@@ -361,15 +388,80 @@ class Camera2Controller(
     /**
      * Applies a zoom ratio to the running preview/record request. The value is clamped to the
      * sensor's `CONTROL_ZOOM_RATIO_RANGE`, so a pinch past the advertised limits cannot make
-     * Camera2 reject the request. Switching lenses resets it to 1x (see [openInternal]).
+     * Camera2 reject the request. Switching lenses restarts at 1x (see [openInternal]); a switch
+     * that carries a ratio back to the main lens goes through [useMainLens].
      */
     fun setZoom(ratio: Float) {
+        cameraHandler.post { applyZoomRatio(ratio) }
+    }
+
+    private fun applyZoomRatio(ratio: Float) {
+        val caps = capabilities ?: return
+        val clamped = caps.clampZoom(ratio)
+        if (clamped == zoomRatio) return
+        zoomRatio = clamped
+        refreshRepeatingRequest()
+        notifyMain { listener.onZoomChanged(effectiveZoom()) }
+    }
+
+    /**
+     * Ratio the chips should show. The ultrawide sensor is opened at its own 1x, so its label is
+     * what the user sees (`0.6x`), scaled by any pinch applied on top of it.
+     */
+    private fun effectiveZoom(): Float {
+        val ultrawide = ultrawideLens
+        return if (ultrawide != null && cameraId == ultrawide.cameraId) {
+            ultrawide.zoomLabel * zoomRatio
+        } else {
+            zoomRatio
+        }
+    }
+
+    /**
+     * Physical orientation of the phone, reported by the activity's `OrientationEventListener`.
+     *
+     * Only the *capture* geometry follows it (`JPEG_ORIENTATION`, `MediaRecorder.setOrientationHint()`);
+     * the preview keeps the display rotation, because the UI itself stays portrait-locked. A clip
+     * already being recorded keeps the hint it was prepared with.
+     */
+    fun setDeviceOrientation(rotationDegrees: Int) {
         cameraHandler.post {
-            val caps = capabilities ?: return@post
-            val clamped = caps.clampZoom(ratio)
-            if (clamped == zoomRatio) return@post
-            zoomRatio = clamped
-            refreshRepeatingRequest()
+            if (deviceRotationDegrees == rotationDegrees) return@post
+            deviceRotationDegrees = rotationDegrees
+            Log.i(TAG, "Physical orientation for capture: $rotationDegrees")
+        }
+    }
+
+    /**
+     * Switches the back lens to the hidden ultrawide sensor behind
+     * [CameraCapabilities.HIDDEN_CAMERA_IDS]; [CameraCapabilities.MAIN_BACK_ID] is the fallback, so
+     * an OEM that refuses the hidden id only costs one reopen.
+     */
+    fun useUltrawideLens() {
+        cameraHandler.post {
+            val ultrawide = ultrawideLens ?: return@post
+            if (recording || capturingPhoto) {
+                notifyMain { listener.onNotice("Hentikan rekaman sebelum berganti lensa") }
+                return@post
+            }
+            if (cameraId == ultrawide.cameraId) return@post
+            openInternal(ultrawide.cameraId, fallbackId = CameraCapabilities.MAIN_BACK_ID)
+        }
+    }
+
+    /** Back to the main back lens, applying [ratio] as soon as it is open. */
+    fun useMainLens(ratio: Float) {
+        cameraHandler.post {
+            if (recording || capturingPhoto) {
+                notifyMain { listener.onNotice("Hentikan rekaman sebelum berganti lensa") }
+                return@post
+            }
+            if (cameraId == CameraCapabilities.MAIN_BACK_ID) {
+                applyZoomRatio(ratio)
+                return@post
+            }
+            pendingZoomRatio = ratio
+            openInternal(CameraCapabilities.MAIN_BACK_ID)
         }
     }
 
@@ -580,37 +672,57 @@ class Camera2Controller(
 
     // ---------------------------------------------------------------- camera lifecycle
 
-    private fun openInternal(targetId: String) {
+    private fun openInternal(targetId: String, fallbackId: String? = null) {
         if (released) return
         closeSession()
         cameraDevice?.close()
         cameraDevice = null
+        probeUltrawideOnce()
         try {
             val characteristics = cameraManager.getCameraCharacteristics(targetId)
             val caps = CameraCapabilities(targetId, characteristics)
             capabilities = caps
             cameraId = targetId
-            // Zoom ranges differ per lens (and a front sensor usually has none): start at 1x.
-            zoomRatio = caps.clampZoom(1f)
+            // Zoom ranges differ per lens (and a front sensor usually has none): start at 1x,
+            // unless the caller is returning from another lens with a ratio to restore.
+            zoomRatio = caps.clampZoom(pendingZoomRatio ?: 1f)
+            pendingZoomRatio = null
             val config = caps.resolveVideo(preset, aspectRatio)
             publishPreviewLayout(caps, config.size)
-            glRenderer?.setMirrorPreview(
-                caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
-            )
             glRenderer?.let { applyGlOrientation(it) }
             notifyMain {
                 listener.onCameraReady(caps)
                 listener.onEngineState(currentPipeline(), stabilization)
+                listener.onZoomChanged(effectiveZoom())
             }
             cameraManager.openCamera(targetId, deviceCallback, cameraHandler)
         } catch (e: CameraAccessException) {
-            notifyMain { listener.onError("Kamera $targetId tidak dapat dibuka (${e.reason})") }
+            fallbackOrReport(targetId, fallbackId, e)
         } catch (e: SecurityException) {
             notifyMain { listener.onError("Izin kamera ditolak") }
         } catch (t: Throwable) {
             Log.e(TAG, "Unable to open camera $targetId", t)
-            notifyMain { listener.onError("Gagal menyiapkan kamera $targetId") }
+            fallbackOrReport(targetId, fallbackId, t)
         }
+    }
+
+    /** Hidden camera ids may be refused by the OEM; reopen [fallbackId] instead of failing. */
+    private fun fallbackOrReport(targetId: String, fallbackId: String?, cause: Throwable) {
+        if (fallbackId != null && fallbackId != targetId) {
+            Log.w(TAG, "Camera $targetId unavailable, falling back to $fallbackId", cause)
+            notifyMain { listener.onNotice("Lensa ultrawide tidak tersedia, memakai kamera utama") }
+            openInternal(fallbackId)
+            return
+        }
+        notifyMain { listener.onError("Kamera $targetId tidak dapat dibuka") }
+    }
+
+    /** One-time probe for an ultrawide sensor hidden behind an unadvertised camera id. */
+    private fun probeUltrawideOnce() {
+        if (ultrawideProbed) return
+        ultrawideProbed = true
+        ultrawideLens = CameraCapabilities.probeUltrawideLens(cameraManager)
+        ultrawideLens?.let { Log.i(TAG, "Hidden ultrawide lens id=${it.cameraId} label=${it.zoomLabel}") }
     }
 
     private val deviceCallback = object : CameraDevice.StateCallback() {
@@ -628,6 +740,15 @@ class Camera2Controller(
         override fun onError(camera: CameraDevice, error: Int) {
             camera.close()
             if (cameraDevice === camera) cameraDevice = null
+            val ultrawide = ultrawideLens
+            if (ultrawide != null && cameraId == ultrawide.cameraId) {
+                // The OEM answered getCameraCharacteristics() but refuses openCamera().
+                Log.w(TAG, "Ultrawide camera ${ultrawide.cameraId} failed ($error), using main lens")
+                ultrawideLens = null
+                notifyMain { listener.onNotice("Lensa ultrawide tidak bisa dibuka, memakai kamera utama") }
+                openInternal(CameraCapabilities.MAIN_BACK_ID)
+                return
+            }
             notifyMain { listener.onError("CameraDevice error: $error") }
         }
     }
@@ -791,6 +912,9 @@ class Camera2Controller(
      * Feeds the sensor orientation, the current display rotation and the lens facing to the GL
      * renderer. Preview frames are rotated upright and mirrored for the front lens there; encoder
      * frames counter-rotate that upright picture so `setOrientationHint()` lands it upright.
+     *
+     * The *display* rotation is deliberate: the preview follows the portrait-locked UI, while the
+     * capture side takes the phone's physical rotation from [jpegOrientation].
      */
     private fun applyGlOrientation(renderer: CameraGlRenderer) {
         val caps = capabilities ?: return
@@ -1447,17 +1571,33 @@ class Camera2Controller(
 
     /**
      * Rotation handed to `MediaRecorder.setOrientationHint()` and to
-     * `CaptureRequest.JPEG_ORIENTATION`. Same `PreviewGeometry` helper the GL renderer uses, so the
-     * file's metadata and the frames it describes cannot drift apart.
+     * `CaptureRequest.JPEG_ORIENTATION`. Same `PreviewGeometry` helper the GL renderer uses, but fed
+     * with the phone's *physical* rotation: the activity is portrait-locked, so the display
+     * rotation would always say "portrait" and a landscape photo or clip would be stored sideways.
+     *
+     * The encoder quad keeps undoing the `SurfaceTexture` turn (see
+     * `CameraGlRenderer.composeEncoderMatrix`), so the stored frames are the sensor buffer and this
+     * hint describes them exactly, whichever way the phone is held.
      */
     private fun jpegOrientation(): Int {
         val caps = capabilities ?: return 90
         return PreviewGeometry.rotationDegrees(
             sensorOrientation = caps.sensorOrientation,
-            displayRotationDegrees = displayRotationDegrees(),
+            displayRotationDegrees = captureRotationDegrees(),
             frontFacing = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT
         )
     }
+
+    /**
+     * Rotation the capture geometry follows: the phone's physical orientation, because the
+     * activity is locked to portrait and [displayRotationDegrees] therefore stays 0.
+     */
+    private fun captureRotationDegrees(): Int =
+        if (deviceRotationDegrees == DeviceOrientation.UNKNOWN) {
+            displayRotationDegrees()
+        } else {
+            deviceRotationDegrees
+        }
 
     private fun displayRotationDegrees(): Int {
         val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -1482,7 +1622,7 @@ class Camera2Controller(
     private fun nextCameraId(): String? {
         val ids = runCatching { cameraManager.cameraIdList.toList() }.getOrNull().orEmpty()
         if (ids.isEmpty()) return null
-        val primary = ids.filter { it == "0" || it == "1" }.sorted()
+        val primary = ids.filter { it == CameraCapabilities.MAIN_BACK_ID || it == FRONT_ID }.sorted()
         if (primary.size >= 2) {
             return if (cameraId == primary.first()) primary.last() else primary.first()
         }
@@ -1525,6 +1665,10 @@ class Camera2Controller(
 
     private companion object {
         const val TAG = "CamonProCamera"
+
+        /** Camera id of the front lens on every device this app targets. */
+        const val FRONT_ID = "1"
+
         const val MIN_RECORDING_MS = 300L
         const val MIN_DB = -60f
         const val AMPLITUDE_INTERVAL_MS = 100L

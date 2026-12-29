@@ -14,10 +14,11 @@ import kotlin.math.sin
  * picture inside the landscape recorder surface so it fills it without stretching and
  * `setOrientationHint()` lands it upright, while a landscape recording keeps the sensor frame.
  *
- * Phase 4 adds two more guarantees: a `SurfaceTexture` transform that already mirrors the front
- * stream must not be mirrored a second time (and the same compensation keeps recorded clips
- * readable), and the gyro-EIS offsets must stay inside the digital crop so no black edge can reach
- * the frame.
+ * Phase 4 adds two more guarantees: the gyro-EIS offsets must stay inside the digital crop so no
+ * black edge can reach the frame, and the front preview is mirrored exactly once.
+ *
+ * Phase 5 decides that mirror from the lens alone ([PreviewGeometry.previewMirror]) and takes the
+ * capture hint from the phone's physical rotation, because the UI stays portrait-locked.
  *
  * Quad convention (see `CameraGlRenderer.setupQuad`): vertex (-1, 1) carries the buffer's top-left
  * texel, (-1, -1) its bottom-left texel, and NDC +Y points up.
@@ -163,8 +164,9 @@ class PreviewGeometryTest {
     }
 
     @Test
-    fun `landscape recording keeps the sensor frame`() {
-        // Phone on its side (display 90) with the back lens: hint 0, so no rotation and no crop.
+    fun `a rotating display keeps the sensor frame`() {
+        // Only reachable if the activity ever unlocks its rotation; the app is portrait-locked.
+        // Display 90 with the back lens: hint 0, so no rotation and no crop.
         buildEncoder(
             width = 3840, height = 2160,
             sensor = 90, display = 90, front = false,
@@ -256,72 +258,94 @@ class PreviewGeometryTest {
         assertPoint(-1f, -1f, -1.12f, 1.12f)
     }
 
-    // ---------------------------------------------------------------- texture mirror
+    // ---------------------------------------------------------------- physical orientation
 
     @Test
-    fun `texMatrix mirror is detected from the determinant`() {
-        // Plain camera transform: a rotation, i.e. orientation preserving.
-        assertFalse(PreviewGeometry.texMatrixMirrors(texMatrix(rotationDegrees = 0f)))
-        assertFalse(PreviewGeometry.texMatrixMirrors(texMatrix(rotationDegrees = 90f)))
-        // A reflection anywhere in the transform flips the determinant negative.
-        assertTrue(PreviewGeometry.texMatrixMirrors(texMatrix(0f, mirrorX = true)))
-        assertTrue(PreviewGeometry.texMatrixMirrors(texMatrix(90f, mirrorX = true)))
+    fun `capture hint follows the physical rotation while the UI stays portrait`() {
+        // The activity is locked to portrait, so `Display.getRotation()` always says 0 and a
+        // landscape photo or clip would be stored sideways. The hint (and `JPEG_ORIENTATION`) comes
+        // from the phone's own orientation instead.
+        assertEquals(90, PreviewGeometry.rotationDegrees(90, 0, frontFacing = false))
+        assertEquals(0, PreviewGeometry.rotationDegrees(90, 90, frontFacing = false))
+        assertEquals(180, PreviewGeometry.rotationDegrees(90, 270, frontFacing = false))
+        assertEquals(270, PreviewGeometry.rotationDegrees(270, 0, frontFacing = true))
+        assertEquals(0, PreviewGeometry.rotationDegrees(270, 90, frontFacing = true))
+        assertEquals(180, PreviewGeometry.rotationDegrees(270, 270, frontFacing = true))
     }
 
     @Test
-    fun `quad mirror compensates the texture mirror`() {
-        // Front lens: exactly one mirror in the composite, whichever side provides it.
-        assertTrue(PreviewGeometry.mirrorInMvp(requestedMirror = true, texMatrixMirrors = false))
-        assertFalse(PreviewGeometry.mirrorInMvp(requestedMirror = true, texMatrixMirrors = true))
-        // Back lens: never mirrored, so a mirrored texture has to be flipped back.
-        assertFalse(PreviewGeometry.mirrorInMvp(requestedMirror = false, texMatrixMirrors = false))
-        assertTrue(PreviewGeometry.mirrorInMvp(requestedMirror = false, texMatrixMirrors = true))
+    fun `landscape capture keeps the frame filled without stretching`() {
+        // The encoder geometry only undoes the SurfaceTexture turn, so turning the phone changes
+        // the hint but never the quad: a landscape clip is neither rotated twice nor squashed.
+        buildEncoder(
+            width = 3840, height = 2160,
+            sensor = 90, display = 0, front = false,
+            encoderWidth = 3840, encoderHeight = 2160
+        )
+        assertEncodedAspect(16f / 9f, 3840f, 2160f)
+        assertNotMirrored()
+    }
+
+    // ---------------------------------------------------------------- preview mirror
+
+    @Test
+    fun `preview mirror follows the lens`() {
+        assertTrue(PreviewGeometry.previewMirror(frontFacing = true))
+        assertFalse(PreviewGeometry.previewMirror(frontFacing = false))
+    }
+
+    @Test
+    fun `front preview quad is mirrored for any texture transform`() {
+        // Regression for the CM7 selfie preview: turning the head left moved the picture right
+        // because the quad was only flipped when the texture determinant looked "unmirrored".
+        val textures = listOf(
+            texMatrix(rotationDegrees = 0f),
+            texMatrix(rotationDegrees = 90f),
+            texMatrix(rotationDegrees = 90f, mirrorX = true),
+            texMatrix(rotationDegrees = 90f, flipY = true)
+        )
+        textures.forEach { tex ->
+            buildPreviewQuad(frontFacing = true)
+            assertTrue("selfie quad must flip (tex=$tex)", mvpDeterminant() < 0f)
+            buildPreviewQuad(frontFacing = false)
+            assertTrue("back quad must not flip (tex=$tex)", mvpDeterminant() > 0f)
+        }
     }
 
     @Test
     fun `front preview is mirrored exactly once with a plain texture`() {
         val tex = texMatrix(rotationDegrees = 90f)
-        buildPreviewWithTexture(tex, mirrorPreview = true)
-        assertTrue("selfie preview must be mirrored", drawnMirrored(tex))
-    }
-
-    @Test
-    fun `front preview is mirrored exactly once when the texture mirrors already`() {
-        // The TECNO CM7 front lens hands the stream over already mirrored; flipping the quad again
-        // was the double-mirror bug.
-        val tex = texMatrix(rotationDegrees = 90f, mirrorX = true)
-        buildPreviewWithTexture(tex, mirrorPreview = true)
+        buildPreviewQuad(frontFacing = true)
         assertTrue("selfie preview must be mirrored", drawnMirrored(tex))
     }
 
     @Test
     fun `back preview is never mirrored`() {
-        val plain = texMatrix(rotationDegrees = 90f)
-        buildPreviewWithTexture(plain, mirrorPreview = false)
-        assertFalse("back preview must not be mirrored", drawnMirrored(plain))
+        val tex = texMatrix(rotationDegrees = 90f)
+        buildPreviewQuad(frontFacing = false)
+        assertFalse("back preview must not be mirrored", drawnMirrored(tex))
+    }
 
-        val mirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
-        buildPreviewWithTexture(mirrored, mirrorPreview = false)
-        assertFalse("mirrored texture must be flipped back", drawnMirrored(mirrored))
+    @Test
+    fun `a vertical flip has a negative determinant too`() {
+        // Why the texture determinant cannot decide the mirror: a plain vertical flip is a
+        // reflection as well, and a horizontal mirror and a vertical flip differ only by a 180°
+        // rotation, so no sign test can tell "already mirrored" from "upside down".
+        assertEquals(
+            texDeterminant(texMatrix(rotationDegrees = 0f, flipY = true)),
+            texDeterminant(texMatrix(rotationDegrees = 0f, mirrorX = true)),
+            EPS
+        )
     }
 
     @Test
     fun `recorded video is never mirrored for either lens`() {
-        // Plain texture: nothing to compensate, so the quad itself must not flip either.
-        val plain = texMatrix(rotationDegrees = 90f)
-        buildEncoderWithTexture(plain, sensor = 270, display = 0, front = true)
+        buildEncoderWithTexture(sensor = 270, display = 0, front = true)
         assertNotMirrored()
-        assertFalse("front clip must stay readable", drawnMirrored(plain))
+        assertFalse("front clip must stay readable", drawnMirrored(texMatrix(rotationDegrees = 90f)))
 
-        // Mirrored texture (the CM7 front stream): the quad flips it back, so the stored frame is
-        // upright and readable even though the quad matrix itself is a reflection.
-        val frontMirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
-        buildEncoderWithTexture(frontMirrored, sensor = 270, display = 0, front = true)
-        assertFalse("front clip must stay readable", drawnMirrored(frontMirrored))
-
-        val backMirrored = texMatrix(rotationDegrees = 90f, mirrorX = true)
-        buildEncoderWithTexture(backMirrored, sensor = 90, display = 0, front = false)
-        assertFalse("back clip must stay readable", drawnMirrored(backMirrored))
+        buildEncoderWithTexture(sensor = 90, display = 0, front = false)
+        assertNotMirrored()
     }
 
     // ---------------------------------------------------------------- stabilisation crop
@@ -392,7 +416,11 @@ class PreviewGeometryTest {
      * transform already delivers the stream upright on the CM7) with an optional horizontal mirror,
      * which is what the front lens adds on that device.
      */
-    private fun texMatrix(rotationDegrees: Float, mirrorX: Boolean = false): FloatArray {
+    private fun texMatrix(
+        rotationDegrees: Float,
+        mirrorX: Boolean = false,
+        flipY: Boolean = false
+    ): FloatArray {
         val radians = Math.toRadians(rotationDegrees.toDouble())
         val c = cos(radians).toFloat()
         val s = sin(radians).toFloat()
@@ -411,19 +439,23 @@ class PreviewGeometryTest {
             m[8] = -m[8]
             m[12] = 1f - m[12]
         }
+        if (flipY) {
+            // v' = 1 - v: negate the second row. Also a reflection, but not a horizontal mirror.
+            m[1] = -m[1]
+            m[5] = -m[5]
+            m[9] = -m[9]
+            m[13] = 1f - m[13]
+        }
         return m
     }
 
     /**
      * Mirrors `CameraGlRenderer.composePreviewMatrix()`: cover-fit into a portrait viewfinder and
-     * flip the quad only when the texture does not already do it.
+     * flip the quad for the front lens only — the texture transform plays no part.
      */
-    private fun buildPreviewWithTexture(tex: FloatArray, mirrorPreview: Boolean) {
+    private fun buildPreviewQuad(frontFacing: Boolean) {
         val scale = PreviewGeometry.coverScale(9f / 16f, 1080f / 1920f)
-        val mirrored = PreviewGeometry.mirrorInMvp(
-            requestedMirror = mirrorPreview,
-            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(tex)
-        )
+        val mirrored = PreviewGeometry.previewMirror(frontFacing)
         PreviewGeometry.buildMvp(
             out = mvp,
             baseX = if (mirrored) -scale[0] else scale[0],
@@ -436,24 +468,19 @@ class PreviewGeometryTest {
         )
     }
 
-    /** Mirrors `CameraGlRenderer.composeEncoderMatrix()`, including its mirror compensation. */
-    private fun buildEncoderWithTexture(
-        tex: FloatArray,
-        sensor: Int,
-        display: Int,
-        front: Boolean
-    ) {
+    /**
+     * Mirrors `CameraGlRenderer.composeEncoderMatrix()`. [display] is the *physical* rotation here,
+     * which is what the encoder matrix and `setOrientationHint()` follow while the UI is
+     * portrait-locked.
+     */
+    private fun buildEncoderWithTexture(sensor: Int, display: Int, front: Boolean) {
         val rotation = PreviewGeometry.rotationDegrees(sensor, display, front)
         val quarterTurn = rotation % 180 == 90
         val rotatedAspect = PreviewGeometry.rotatedAspect(1920, 1080, rotation)
         val scale = PreviewGeometry.encoderScale(rotatedAspect, 16f / 9f, quarterTurn)
-        val mirrored = PreviewGeometry.mirrorInMvp(
-            requestedMirror = false,
-            texMatrixMirrors = PreviewGeometry.texMatrixMirrors(tex)
-        )
         PreviewGeometry.buildMvp(
             out = mvp,
-            baseX = if (mirrored) -scale[0] else scale[0],
+            baseX = scale[0],
             baseY = scale[1],
             rotationDegrees = PreviewGeometry.encoderQuadRotation(rotation),
             eisRollDegrees = 0f,
@@ -462,6 +489,10 @@ class PreviewGeometryTest {
             zoom = 1f
         )
     }
+
+    private fun mvpDeterminant(): Float = mvp[0] * mvp[5] - mvp[1] * mvp[4]
+
+    private fun texDeterminant(tex: FloatArray): Float = tex[0] * tex[5] - tex[1] * tex[4]
 
     /**
      * What the shader actually shows: the quad vertex is drawn at `mvp · (x, y)` and samples
