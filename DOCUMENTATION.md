@@ -346,6 +346,66 @@ digelapkan (maksimum 35% pada `uVignette = 1`). Tiga preset baru:
 Chip-nya otomatis muncul di `Row` yang bisa di-scroll (`ColorProfile.entries`), dan `ColorProfileTest`
 mengunci label, vignette, serta hubungan Authentic vs Vibrant.
 
+## 3h. Fase 6 — Video Lebih Halus, Mirror Depan Definitif & Tombol Galeri
+
+**1. Preset 60fps lewat high-speed session.** `CameraCapabilities.highSpeedRangeFor()` hanya
+menerima `getHighSpeedVideoFpsRangesFor(size)` yang `upper == fps`; rentang seperti `[30, 120]`
+ditolak karena akan merekam 120fps di balik preset 60fps (file jadi setengah kecepatan). Bila
+ukuran 1080p hanya muncul di `getHighSpeedVideoSizes()` (tidak di daftar `MediaRecorder`), negosiasi
+memakai ukuran high-speed dengan rasio yang sama. Karena constrained session hanya menerima buffer
+dari daftar high-speed, ukuran surface preview/OES diambil dari
+`previewSurfaceSizeFor(config)` — bukan `previewSizeFor()` yang membatasi 1080p. Rekaman high-speed
+selalu memakai surface recorder langsung (`encoderUsesGl = false`): tanpa color grading dan tanpa
+gyro-EIS, dan UI memberi tahu hal itu. Kalau perangkat menolak constrained session,
+`beginRecording()` mencoba sekali lagi dengan `forceStandardSession = true` (sesi standar 30fps),
+bukan menggagalkan rekaman.
+
+**2. Preview stabilization (API 33) & tuning OIS/Gyro-EIS.**
+`CameraCapabilities.supportsPreviewStabilization` membaca
+`CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION`; mode ini dipilih untuk SMOOTH+/ACTION
+karena HAL menstabilkan preview dan rekaman sekaligus, dan — seperti
+`CONTROL_VIDEO_STABILIZATION_MODE_ON` — tidak boleh berjalan bersama OIS. Karena dua loop koreksi
+(HAL crop + gyro crop) itulah sumber *rubber-banding* saat panning, `StabilizerTuning.forMode()`
+menerima `StabilizerAssist`:
+
+* `NONE` — software menanggung semua koreksi;
+* `OIS` — gain roll/pan diturunkan (±25–30%) dan deadzone dilebarkan;
+* `HARDWARE_PREVIEW` — gain turun sampai ±65–75%, deadzone 1,8×, pan-follow lebih lambat.
+
+`cropZoom` tidak pernah berubah, jadi clamp `PreviewGeometry.clampStabilizerOffset()` tetap valid.
+`StabilizerShaping` (Kotlin murni, diuji `StabilizerTuningTest`) menambahkan:
+
+* **deadzone** — residu di bawah ±0,08° (SMOOTH+) / ±0,12° (ACTION) diabaikan, jadi noise sensor
+  tidak membuat frame "bernafas";
+* **pan gate** — koreksi penuh sampai setengah `panFollowSpeed`, lalu memudar linier ke
+  `panFollowFloor` (0,25 / 0,35) pada kecepatan pan tinggi. Pan yang disengaja diikuti, bukan
+  dilawan; `GyroStabilizer` menyaring `|rate|` per sumbu menjadi `panSpeed` untuk menggerakkannya.
+
+**3. Sesi ditutup sebelum dikonfigurasi ulang.** `createPreviewSession()`, `takePhoto()` dan
+`startRecording()` memakai `closeSessionThen { }`: sesi lama di-`stopRepeating()` + `close()` dan
+sesi baru baru dibuat dari callback `onClosed` (timeout 400ms sebagai jaring pengaman). Membuat sesi
+saat HAL masih membongkar sesi lama adalah penyebab kilatan
+"Konfigurasi preview ditolak perangkat" saat berpindah ke 4K/2K; selain itu OES `SurfaceTexture`
+kini hanya dilepas setelah kamera benar-benar berhenti menulis. Sesi preview yang ditolak dicoba
+sekali lagi pada sesi baru sebelum error ditampilkan.
+
+**4. Mirror depan definitif + toggle.** Stream depan CM7 sampai ke tekstur OES **tanpa** mirror,
+jadi kuad tidak boleh membaliknya secara default. `PreviewGeometry.previewMirror(frontFacing,
+mirrorFront)` hanya `true` untuk lensa depan saat toggle aktif; `CameraGlRenderer.setMirrorPreview()`
+menerapkannya lewat `baseX` di matriks preview (tanpa restart sesi), dan fallback `TextureView`
+memakai flag yang sama (`scaleX = -cover`). Frame rekaman tetap tidak pernah di-mirror, jadi teks di
+video tetap terbaca. Tombol `MIRROR` muncul di kanan shutter hanya saat kamera depan aktif.
+
+**5. Tombol thumbnail galeri.** `MediaStoreSaver.latestCapture()` meng-query album
+`DCIM/CamonProStudio` (foto/video terbaru berdasarkan `DATE_ADDED`, `_ID`) sehingga thumbnail tetap
+ada setelah proses aplikasi mati. `loadThumbnail()` memakai `ContentResolver.loadThumbnail(uri,
+Size(128, 128), null)` di API 29+ (fallback `BitmapFactory` dengan `inSampleSize` di bawahnya).
+`CameraViewModel` menyimpan `latestCaptureUri/Mime/IsVideo/Thumbnail` di UI state dan memuatnya di
+`Dispatchers.IO` (saat `onStart()` dan setelah setiap simpan), jadi UI tidak pernah tersendat. Tombol
+bulat di kiri shutter menampilkan thumbnail (border + badge play untuk video, placeholder `GALERI`
+bila kosong) dan membuka aplikasi galeri bawaan lewat `Intent(ACTION_VIEW)` dengan
+`FLAG_GRANT_READ_URI_PERMISSION`, dibungkus `runCatching` + toast bila tidak ada viewer.
+
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 
 Seluruh proses *compile* APK dijalankan di server cloud menggunakan **GitHub Actions**:

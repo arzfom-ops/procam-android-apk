@@ -81,6 +81,9 @@ class Camera2Controller(
 
         /** OpenGL is unavailable — the UI must swap back to the TextureView preview. */
         fun onGlFallback(message: String) = Unit
+
+        /** Front-preview mirror actually applied by the GL matrix (or the TextureView fallback). */
+        fun onMirrorPreviewChanged(enabled: Boolean) = Unit
     }
 
     private val cameraManager =
@@ -163,6 +166,30 @@ class Camera2Controller(
     /** Set by the fast-shutter hint when AE picked a shutter slow enough to blur gyro-EIS. */
     private val fastShutter = FastShutterState()
 
+    /**
+     * Front-preview mirror requested by the UI. The camera stream is *not* mirrored by the HAL, so
+     * this is the only place the selfie preview can be flipped; recorded frames stay unmirrored.
+     */
+    private var mirrorPreview = false
+
+    /**
+     * Set when the device rejected a constrained high-speed session: the next attempt negotiates a
+     * standard 30 fps session instead of failing the recording.
+     */
+    private var forceStandardSession = false
+
+    /** Action queued behind the `onClosed` of the session currently being torn down. */
+    private var pendingSessionAction: (() -> Unit)? = null
+    private var closingSession: CameraCaptureSession? = null
+    private var previewRetried = false
+
+    private val sessionCloseTimeout = Runnable {
+        if (pendingSessionAction != null) {
+            Log.w(TAG, "onClosed did not arrive, continuing without it")
+            runPendingSessionAction()
+        }
+    }
+
     /** Polls MediaRecorder.maxAmplitude so the audio meter keeps moving during a recording. */
     private val amplitudePoll = object : Runnable {
         override fun run() {
@@ -232,6 +259,7 @@ class Camera2Controller(
         glView = view
         val renderer = ensureGlRenderer()
         renderer.setColorProfile(colorProfile)
+        renderer.setMirrorPreview(mirrorPreview)
         applyGlOrientation(renderer)
 
         val callback = object : SurfaceHolder.Callback {
@@ -318,9 +346,11 @@ class Camera2Controller(
         cameraHandler.post {
             if (recording || capturingPhoto || preset.id == newPreset.id) return@post
             preset = newPreset
+            // A new preset deserves a fresh high-speed attempt.
+            forceStandardSession = false
             val caps = capabilities ?: return@post
-            val config = caps.resolveVideo(preset, aspectRatio)
-            publishPreviewLayout(caps, config.size)
+            val config = configFor(caps)
+            publishPreviewLayout(caps, config)
             notifyMain { listener.onCameraReady(caps) }
             if (cameraDevice != null) createPreviewSession()
         }
@@ -334,11 +364,26 @@ class Camera2Controller(
         cameraHandler.post {
             if (recording || capturingPhoto || aspectRatio == newAspect) return@post
             aspectRatio = newAspect
+            forceStandardSession = false
             val caps = capabilities ?: return@post
-            val config = caps.resolveVideo(preset, aspectRatio)
-            publishPreviewLayout(caps, config.size)
+            val config = configFor(caps)
+            publishPreviewLayout(caps, config)
             notifyMain { listener.onCameraReady(caps) }
             if (cameraDevice != null) createPreviewSession()
+        }
+    }
+
+    /**
+     * Front-camera preview mirror toggle. The GL matrix reads it on the next frame, so switching it
+     * never restarts the session; the TextureView fallback reads the same flag from the UI state.
+     * Recorded frames are never mirrored, so saved clips stay readable either way.
+     */
+    fun setMirrorPreview(enabled: Boolean) {
+        cameraHandler.post {
+            if (mirrorPreview == enabled) return@post
+            mirrorPreview = enabled
+            glRenderer?.setMirrorPreview(enabled)
+            notifyMain { listener.onMirrorPreviewChanged(enabled) }
         }
     }
 
@@ -483,116 +528,123 @@ class Camera2Controller(
     fun takePhoto() {
         cameraHandler.post {
             if (mode != CaptureMode.PHOTO || recording || capturingPhoto) return@post
-            val device = cameraDevice ?: return@post
-            val caps = capabilities ?: return@post
             // The fast-shutter hint drives AE off with its own exposure; a still taken under that
             // lock comes out wrong, so drop it before the capture sequence starts.
             fastShutter.reset()
-            closeSession()
-            val preview = previewTargetSurface() ?: return@post
-            val size = caps.photoSize(aspectRatio)
-            try {
-                val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
-                reader.setOnImageAvailableListener({ handlePhoto(it) }, cameraHandler)
-                photoReader = reader
-                capturingPhoto = true
-                photoCaptureIssued = false
-                notifyMain { listener.onPhotoCaptureState(true) }
-                device.createCaptureSession(
-                    listOf(preview, reader.surface),
-                    object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(session: CameraCaptureSession) {
-                            this@Camera2Controller.session = session
-                            try {
-                                session.setRepeatingRequest(
-                                    device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                        addTarget(preview)
-                                        applyPreviewSettings(this, caps)
-                                    }.build(),
-                                    null,
-                                    cameraHandler
-                                )
-                                startPrecapture(device, session, preview, caps)
-                            } catch (t: Throwable) {
-                                Log.e(TAG, "Still capture failed", t)
-                                failPhoto("Gagal memotret")
-                            }
-                        }
+            // Wait for the preview session to be released before the still session is created.
+            closeSessionThen { beginPhotoCapture() }
+        }
+    }
 
-                        override fun onConfigureFailed(session: CameraCaptureSession) {
-                            failPhoto("Sesi foto tidak didukung")
+    private fun beginPhotoCapture() {
+        if (released || capturingPhoto) return
+        val device = cameraDevice ?: return
+        val caps = capabilities ?: return
+        val preview = previewTargetSurface() ?: return
+        val size = caps.photoSize(aspectRatio)
+        try {
+            val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
+            reader.setOnImageAvailableListener({ handlePhoto(it) }, cameraHandler)
+            photoReader = reader
+            capturingPhoto = true
+            photoCaptureIssued = false
+            notifyMain { listener.onPhotoCaptureState(true) }
+            device.createCaptureSession(
+                listOf(preview, reader.surface),
+                sessionCallback(
+                    onConfigured = { session ->
+                        this@Camera2Controller.session = session
+                        try {
+                            session.setRepeatingRequest(
+                                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                    addTarget(preview)
+                                    applyPreviewSettings(this, caps)
+                                }.build(),
+                                null,
+                                cameraHandler
+                            )
+                            startPrecapture(device, session, preview, caps)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Still capture failed", t)
+                            failPhoto("Gagal memotret")
                         }
                     },
-                    cameraHandler
-                )
-            } catch (t: Throwable) {
-                Log.e(TAG, "Unable to start photo session", t)
-                failPhoto("Gagal menyiapkan foto")
-            }
+                    onConfigureFailed = { failPhoto("Sesi foto tidak didukung") }
+                ),
+                cameraHandler
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unable to start photo session", t)
+            failPhoto("Gagal menyiapkan foto")
         }
     }
 
     fun startRecording() {
         cameraHandler.post {
             if (recording || capturingPhoto) return@post
-            val device = cameraDevice ?: return@post
             // Orientation hint and preview matrix must match the phone as it is held right now.
             glRenderer?.let { applyGlOrientation(it) }
-            closeSession()
-            val preview = previewTargetSurface() ?: return@post
-            val caps = capabilities ?: return@post
-            val config = caps.resolveVideo(preset, aspectRatio)
-            if (config.degraded) {
+            // The preview session has to be gone before the record session is configured.
+            closeSessionThen { beginRecording() }
+        }
+    }
+
+    private fun beginRecording() {
+        if (released || recording || capturingPhoto) return
+        val device = cameraDevice ?: return
+        val preview = previewTargetSurface() ?: return
+        val caps = capabilities ?: return
+        val config = configFor(caps)
+        if (config.degraded) {
+            notifyMain {
+                listener.onNotice(
+                    "${preset.label} tidak didukung, merekam pada ${config.fps}fps"
+                )
+            }
+        }
+        try {
+            // MediaRecorder needs exclusive mic access: drop AudioRecord before prepare().
+            audioRouter?.suspendMeter()
+            val pending = MediaStoreSaver.createPendingVideo(context)
+            pendingVideo = pending
+            val recorder = prepareRecorder(config, pending)
+            mediaRecorder = recorder
+
+            // GPU encode path: the encoder surface is fed by the shader. High-speed constrained
+            // sessions only accept one preview + one record surface, so they stay direct.
+            val renderer = if (useGlPipeline) glRenderer else null
+            encoderUsesGl = renderer != null && !config.highSpeed &&
+                renderer.prepareEncoder(
+                    recorder.surface,
+                    config.size.width,
+                    config.size.height
+                )
+            if (useGlPipeline && !encoderUsesGl) {
                 notifyMain {
                     listener.onNotice(
-                        "${preset.label} tidak didukung, merekam pada ${config.fps}fps"
+                        if (config.highSpeed) {
+                            "High-speed: rekaman langsung tanpa color/EIS shader"
+                        } else {
+                            "Encoder OpenGL tidak tersedia — rekaman memakai surface langsung"
+                        }
                     )
                 }
             }
-            try {
-                // MediaRecorder needs exclusive mic access: drop AudioRecord before prepare().
-                audioRouter?.suspendMeter()
-                val pending = MediaStoreSaver.createPendingVideo(context)
-                pendingVideo = pending
-                val recorder = prepareRecorder(config, pending)
-                mediaRecorder = recorder
 
-                // GPU encode path: the encoder surface is fed by the shader. High-speed constrained
-                // sessions only accept one preview + one record surface, so they stay direct.
-                val renderer = if (useGlPipeline) glRenderer else null
-                encoderUsesGl = renderer != null && !config.highSpeed &&
-                    renderer.prepareEncoder(
-                        recorder.surface,
-                        config.size.width,
-                        config.size.height
-                    )
-                if (useGlPipeline && !encoderUsesGl) {
-                    notifyMain {
-                        listener.onNotice(
-                            if (config.highSpeed) {
-                                "High-speed: rekaman langsung tanpa color/EIS shader"
+            val surfaces = if (encoderUsesGl) {
+                listOf(preview)
+            } else {
+                listOf(preview, recorder.surface)
+            }
+            if (config.highSpeed) {
+                device.createConstrainedHighSpeedCaptureSession(
+                    surfaces,
+                    sessionCallback(
+                        onConfigured = { session ->
+                            val constrained = session as? CameraConstrainedHighSpeedCaptureSession
+                            if (constrained == null) {
+                                failRecording("High-speed session tidak tersedia")
                             } else {
-                                "Encoder OpenGL tidak tersedia — rekaman memakai surface langsung"
-                            }
-                        )
-                    }
-                }
-
-                val surfaces = if (encoderUsesGl) {
-                    listOf(preview)
-                } else {
-                    listOf(preview, recorder.surface)
-                }
-                if (config.highSpeed) {
-                    device.createConstrainedHighSpeedCaptureSession(
-                        surfaces,
-                        object : CameraCaptureSession.StateCallback() {
-                            override fun onConfigured(session: CameraCaptureSession) {
-                                val constrained = session as? CameraConstrainedHighSpeedCaptureSession
-                                if (constrained == null) {
-                                    failRecording("High-speed session tidak tersedia")
-                                    return
-                                }
                                 this@Camera2Controller.session = constrained
                                 highSpeedSession = true
                                 try {
@@ -601,11 +653,13 @@ class Camera2Controller(
                                     recording = true
                                     notifyMain { listener.onRecordingStarted() }
                                     cameraHandler.post(amplitudePoll)
-                                    val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                        addTarget(preview)
-                                        if (!encoderUsesGl) addTarget(recorder.surface)
-                                        applyRecordSettings(this, config)
-                                    }.build()
+                                    val request = device
+                                        .createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                        .apply {
+                                            addTarget(preview)
+                                            if (!encoderUsesGl) addTarget(recorder.surface)
+                                            applyRecordSettings(this, config)
+                                        }.build()
                                     constrained.setRepeatingBurst(
                                         constrained.createHighSpeedRequestList(request),
                                         null,
@@ -616,53 +670,59 @@ class Camera2Controller(
                                     failRecording("Rekaman high-speed gagal dimulai")
                                 }
                             }
-
-                            override fun onConfigureFailed(session: CameraCaptureSession) {
-                                failRecording("High-speed session ditolak perangkat")
-                            }
                         },
-                        cameraHandler
-                    )
-                } else {
-                    device.createCaptureSession(
-                        surfaces,
-                        object : CameraCaptureSession.StateCallback() {
-                            override fun onConfigured(session: CameraCaptureSession) {
-                                this@Camera2Controller.session = session
-                                try {
-                                    recorder.start()
-                                    recordingStartMs = SystemClock.elapsedRealtime()
-                                    recording = true
-                                    if (encoderUsesGl) glRenderer?.setEncoderEnabled(true)
-                                    notifyMain { listener.onRecordingStarted() }
-                                    cameraHandler.post(amplitudePoll)
-                                    val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        onConfigureFailed = {
+                            // Safe fallback: this device advertises 60 fps but refuses the
+                            // constrained session, so record 30 fps on a standard session.
+                            forceStandardSession = true
+                            failRecording(
+                                "High-speed ditolak perangkat, merekam 30fps",
+                                fallbackToStandard = true
+                            )
+                        }
+                    ),
+                    cameraHandler
+                )
+            } else {
+                device.createCaptureSession(
+                    surfaces,
+                    sessionCallback(
+                        onConfigured = { session ->
+                            this@Camera2Controller.session = session
+                            try {
+                                recorder.start()
+                                recordingStartMs = SystemClock.elapsedRealtime()
+                                recording = true
+                                if (encoderUsesGl) glRenderer?.setEncoderEnabled(true)
+                                notifyMain { listener.onRecordingStarted() }
+                                cameraHandler.post(amplitudePoll)
+                                val request = device
+                                    .createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                                    .apply {
                                         addTarget(preview)
                                         if (!encoderUsesGl) addTarget(recorder.surface)
                                         applyRecordSettings(this, config)
                                     }.build()
-                                    session.setRepeatingRequest(
-                                        request,
-                                        fastShutterCallback,
-                                        cameraHandler
-                                    )
-                                } catch (t: Throwable) {
-                                    Log.e(TAG, "Recording failed", t)
-                                    failRecording("Rekaman gagal dimulai")
-                                }
-                            }
-
-                            override fun onConfigureFailed(session: CameraCaptureSession) {
-                                failRecording("Konfigurasi rekaman ditolak perangkat")
+                                session.setRepeatingRequest(
+                                    request,
+                                    fastShutterCallback,
+                                    cameraHandler
+                                )
+                            } catch (t: Throwable) {
+                                Log.e(TAG, "Recording failed", t)
+                                failRecording("Rekaman gagal dimulai")
                             }
                         },
-                        cameraHandler
-                    )
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "Unable to prepare recorder", t)
-                failRecording("MediaRecorder gagal disiapkan")
+                        onConfigureFailed = {
+                            failRecording("Konfigurasi rekaman ditolak perangkat")
+                        }
+                    ),
+                    cameraHandler
+                )
             }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unable to prepare recorder", t)
+            failRecording("MediaRecorder gagal disiapkan")
         }
     }
 
@@ -677,6 +737,7 @@ class Camera2Controller(
         closeSession()
         cameraDevice?.close()
         cameraDevice = null
+        forceStandardSession = false
         probeUltrawideOnce()
         try {
             val characteristics = cameraManager.getCameraCharacteristics(targetId)
@@ -687,14 +748,18 @@ class Camera2Controller(
             // unless the caller is returning from another lens with a ratio to restore.
             zoomRatio = caps.clampZoom(pendingZoomRatio ?: 1f)
             pendingZoomRatio = null
-            val config = caps.resolveVideo(preset, aspectRatio)
-            publishPreviewLayout(caps, config.size)
-            glRenderer?.let { applyGlOrientation(it) }
+            val config = configFor(caps)
+            publishPreviewLayout(caps, config)
+            glRenderer?.let { renderer ->
+                renderer.setMirrorPreview(mirrorPreview)
+                applyGlOrientation(renderer)
+            }
             notifyMain {
                 listener.onCameraReady(caps)
                 listener.onEngineState(currentPipeline(), stabilization)
                 listener.onZoomChanged(effectiveZoom())
             }
+            updateGyroState()
             cameraManager.openCamera(targetId, deviceCallback, cameraHandler)
         } catch (e: CameraAccessException) {
             fallbackOrReport(targetId, fallbackId, e)
@@ -753,39 +818,27 @@ class Camera2Controller(
         }
     }
 
+    /**
+     * Rebuilds the preview session. The running session is closed *first* and the new one is only
+     * created once the device has released it (`onClosed`): creating a session while the previous
+     * one is still being torn down is what made 4K/2K switches flash "Konfigurasi preview ditolak
+     * perangkat". Waiting also guarantees the OES `SurfaceTexture` is only released after the
+     * camera stopped writing into it.
+     */
     private fun createPreviewSession() {
+        if (released || !surfaceReady) return
+        closeSessionThen { configurePreviewSession() }
+    }
+
+    private fun configurePreviewSession() {
         if (released || !surfaceReady) return
         val device = cameraDevice ?: return
         val caps = capabilities ?: return
-        // Close first: a preset change recreates the OES SurfaceTexture, and the camera must not
-        // still be writing into the old buffer queue while it is released.
-        closeSession()
         val preview = previewTargetSurface() ?: return
         try {
             device.createCaptureSession(
                 listOf(preview),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        this@Camera2Controller.session = session
-                        try {
-                            session.setRepeatingRequest(
-                                device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                    addTarget(preview)
-                                    applyPreviewSettings(this, caps)
-                                }.build(),
-                                fastShutterCallback,
-                                cameraHandler
-                            )
-                        } catch (t: Throwable) {
-                            Log.e(TAG, "Preview request failed", t)
-                            notifyMain { listener.onError("Preview gagal dimulai") }
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        notifyMain { listener.onError("Konfigurasi preview ditolak perangkat") }
-                    }
-                },
+                previewSessionCallback(device, caps, preview),
                 cameraHandler
             )
         } catch (t: Throwable) {
@@ -794,8 +847,113 @@ class Camera2Controller(
         }
     }
 
+    private fun previewSessionCallback(
+        device: CameraDevice,
+        caps: CameraCapabilities,
+        preview: Surface
+    ): CameraCaptureSession.StateCallback = sessionCallback(
+        onConfigured = { session ->
+            this@Camera2Controller.session = session
+            previewRetried = false
+            try {
+                session.setRepeatingRequest(
+                    device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                        addTarget(preview)
+                        applyPreviewSettings(this, caps)
+                    }.build(),
+                    fastShutterCallback,
+                    cameraHandler
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "Preview request failed", t)
+                notifyMain { listener.onError("Preview gagal dimulai") }
+            }
+        },
+        onConfigureFailed = {
+            // One retry on a brand-new session: a HAL that is still tearing down the previous
+            // configuration refuses the first attempt but accepts the second.
+            if (!previewRetried) {
+                previewRetried = true
+                Log.w(TAG, "Preview session rejected, retrying once")
+                closeSessionThen { configurePreviewSession() }
+            } else {
+                previewRetried = false
+                notifyMain { listener.onError("Konfigurasi preview ditolak perangkat") }
+            }
+        }
+    )
+
+    /**
+     * Session callback factory. Preview, still and record sessions all go through it so the close
+     * handshake in [closeSessionThen] works for every one of them: only the callback that owns the
+     * session being torn down may resume the queued action.
+     */
+    private fun sessionCallback(
+        onConfigured: (CameraCaptureSession) -> Unit,
+        onConfigureFailed: () -> Unit
+    ): CameraCaptureSession.StateCallback = object : CameraCaptureSession.StateCallback() {
+        override fun onConfigured(session: CameraCaptureSession) = onConfigured(session)
+
+        override fun onConfigureFailed(session: CameraCaptureSession) = onConfigureFailed()
+
+        override fun onClosed(session: CameraCaptureSession) {
+            if (closingSession === session) runPendingSessionAction()
+        }
+    }
+
+    /**
+     * Closes the running session and runs [action] from its `onClosed` callback, with a timeout so a
+     * HAL that never reports the close cannot wedge the camera. Every session switch goes through
+     * here; [closeSession] stays for the paths that close the camera device right afterwards.
+     */
+    private fun closeSessionThen(action: () -> Unit) {
+        if (released) return
+        cancelPrecaptureDeadline()
+        // A close is already in flight: replace the queued action instead of configuring a new
+        // session while the HAL is still tearing the previous one down. Last request wins — it
+        // carries the newest user intent (shutter, record, preset switch).
+        if (pendingSessionAction != null) {
+            pendingSessionAction = action
+            return
+        }
+        val current = session
+        if (current == null) {
+            highSpeedSession = false
+            action()
+            return
+        }
+        pendingSessionAction = action
+        closingSession = current
+        session = null
+        highSpeedSession = false
+        try {
+            current.stopRepeating()
+        } catch (t: Throwable) {
+            Log.w(TAG, "stopRepeating failed", t)
+        }
+        try {
+            current.close()
+        } catch (t: Throwable) {
+            Log.w(TAG, "session.close failed", t)
+            runPendingSessionAction()
+            return
+        }
+        cameraHandler.postDelayed(sessionCloseTimeout, SESSION_CLOSE_TIMEOUT_MS)
+    }
+
+    private fun runPendingSessionAction() {
+        cameraHandler.removeCallbacks(sessionCloseTimeout)
+        closingSession = null
+        val action = pendingSessionAction ?: return
+        pendingSessionAction = null
+        cameraHandler.post(action)
+    }
+
     private fun closeSession() {
         cancelPrecaptureDeadline()
+        cameraHandler.removeCallbacks(sessionCloseTimeout)
+        pendingSessionAction = null
+        closingSession = null
         try {
             session?.stopRepeating()
         } catch (t: Throwable) {
@@ -836,8 +994,9 @@ class Camera2Controller(
             scheduleGlFallback("Mesin OpenGL tidak tersedia")
             return null
         }
-        val config = caps.resolveVideo(preset, aspectRatio)
-        val inputSize = caps.glInputSizeFor(config.size)
+        // High-speed sessions only accept their own advertised sizes, so the negotiated config —
+        // not the 1080p-capped preview size — decides the OES buffer.
+        val inputSize = caps.previewSurfaceSizeFor(configFor(caps))
         val surface = renderer.requestInputSurface(inputSize.width, inputSize.height)
         if (surface == null) {
             scheduleGlFallback("Surface OpenGL tidak dapat dibuat (memori GPU penuh?)")
@@ -898,12 +1057,28 @@ class Camera2Controller(
         glRenderer = null
     }
 
-    /** Gyro-EIS only runs inside the OpenGL pipeline; OIS is pure Camera2 metadata. */
+    /**
+     * Gyro-EIS only runs inside the OpenGL pipeline; OIS is pure Camera2 metadata.
+     *
+     * The tuning is softened by whatever the hardware already does ([StabilizerAssist]): lens OIS
+     * removes the high-frequency shake, and API 33 preview stabilization crops and shifts the whole
+     * stream itself — running the full software correction on top of either is exactly the
+     * rubber-banding the two competing loops produce while panning.
+     */
     private fun updateGyroState() {
+        val caps = capabilities
+        val assist = when {
+            caps == null -> StabilizerAssist.NONE
+            stabilization.usesGyroEis && caps.supportsPreviewStabilization ->
+                StabilizerAssist.HARDWARE_PREVIEW
+            stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization ->
+                StabilizerAssist.OIS
+            else -> StabilizerAssist.NONE
+        }
         val eis = stabilization.usesGyroEis &&
             useGlPipeline &&
             gyroStabilizer.isAvailable
-        gyroStabilizer.setTuning(StabilizerTuning.forMode(stabilization))
+        gyroStabilizer.setTuning(StabilizerTuning.forMode(stabilization, assist))
         gyroStabilizer.setEnabled(eis)
         glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis)
     }
@@ -961,7 +1136,7 @@ class Camera2Controller(
         return session != null
     }
 
-    private fun currentFps(): Int = capabilities?.resolveVideo(preset, aspectRatio)?.fps ?: 30
+    private fun currentFps(): Int = capabilities?.let { configFor(it).fps } ?: 30
 
     private val fastShutterCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -1326,7 +1501,7 @@ class Camera2Controller(
         createPreviewSession()
     }
 
-    private fun failRecording(message: String) {
+    private fun failRecording(message: String, fallbackToStandard: Boolean = false) {
         cameraHandler.removeCallbacks(amplitudePoll)
         if (encoderUsesGl) {
             glRenderer?.pauseEncoderAndWait()
@@ -1346,6 +1521,12 @@ class Camera2Controller(
         pendingVideo = null
         recording = false
         audioRouter?.resumeMeter()
+        if (fallbackToStandard) {
+            // Keep the user informed but do not treat it as an error: the retry records at 30 fps.
+            notifyMain { listener.onNotice(message) }
+            cameraHandler.post { beginRecording() }
+            return
+        }
         notifyMain { listener.onError(message) }
         createPreviewSession()
     }
@@ -1375,7 +1556,7 @@ class Camera2Controller(
         caps: CameraCapabilities,
         afMode: Int
     ) {
-        val config = caps.resolveVideo(preset, aspectRatio)
+        val config = configFor(caps)
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange(caps, config))
         applyZoom(builder, caps, config.highSpeed)
@@ -1428,11 +1609,13 @@ class Camera2Controller(
     /**
      * Layer 1 of [StabilizationMode.SMOOTH] / [StabilizationMode.ACTION]: hardware stabilisation.
      *
-     * OIS is preferred when the lens reports it — ACTION keeps it on for the back camera too, it is
-     * the only layer that removes the shake before it reaches the sensor.
-     * `CONTROL_VIDEO_STABILIZATION_MODE_ON` is only requested when OIS is not active — Camera2
-     * rejects both at once on most devices — so the software gyro-EIS crop in `CameraGlRenderer`
-     * stays the second layer. High-speed constrained sessions reject these keys entirely.
+     * `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` (API 33+) is preferred when the HAL
+     * advertises it: it stabilises the preview *and* the recorded stream with the device's own crop,
+     * which is what the stock camera uses. It is mutually exclusive with lens OIS, exactly like
+     * `CONTROL_VIDEO_STABILIZATION_MODE_ON`, so OIS is only requested when preview stabilization is
+     * not. Either way the software gyro-EIS crop in `CameraGlRenderer` stays the second layer, but
+     * softened by `StabilizerAssist` so the two do not fight. High-speed constrained sessions reject
+     * these keys entirely.
      */
     private fun applyStabilization(
         builder: CaptureRequest.Builder,
@@ -1441,7 +1624,10 @@ class Camera2Controller(
     ) {
         if (highSpeed) return
         val software = stabilization.usesGyroEis
-        val oisOn = stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization
+        val previewStab = software && caps.supportsPreviewStabilization
+        val oisOn = stabilization != StabilizationMode.OFF &&
+            caps.supportsOpticalStabilization &&
+            !previewStab
         if (caps.hasOpticalStabilizationKey) {
             builder.set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -1453,15 +1639,13 @@ class Camera2Controller(
             )
         }
         if (caps.hasVideoStabilizationKey) {
-            val videoStabOn = software && caps.supportsVideoStabilization && !oisOn
-            builder.set(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                if (videoStabOn) {
+            val mode = when {
+                previewStab -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                software && caps.supportsVideoStabilization && !oisOn ->
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                } else {
-                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-                }
-            )
+                else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, mode)
         }
     }
 
@@ -1550,7 +1734,7 @@ class Camera2Controller(
                     mediaRecorder?.surface?.let { addTarget(it) }
                 }
                 if (recording) {
-                    applyRecordSettings(this, caps.resolveVideo(preset, aspectRatio))
+                    applyRecordSettings(this, configFor(caps))
                 } else {
                     applyPreviewSettings(this, caps)
                 }
@@ -1563,8 +1747,15 @@ class Camera2Controller(
 
     // ---------------------------------------------------------------- misc helpers
 
-    private fun publishPreviewLayout(caps: CameraCapabilities, videoSize: Size) {
-        val previewSize = caps.previewSizeFor(videoSize)
+    /**
+     * Negotiated video config for the running preset. [forceStandardSession] downgrades a 60 fps
+     * preset to the 30 fps standard session after the device rejected the high-speed one.
+     */
+    private fun configFor(caps: CameraCapabilities): ResolvedVideoConfig =
+        caps.resolveVideo(preset, aspectRatio, allowHighSpeed = !forceStandardSession)
+
+    private fun publishPreviewLayout(caps: CameraCapabilities, config: ResolvedVideoConfig) {
+        val previewSize = caps.previewSurfaceSizeFor(config)
         val aspect = caps.displayAspectFor(previewSize)
         notifyMain { listener.onPreviewLayout(previewSize, aspect) }
     }
@@ -1677,6 +1868,12 @@ class Camera2Controller(
 
         /** How long the still waits for AF/AE to settle before capturing anyway. */
         const val PRECAPTURE_TIMEOUT_MS = 1500L
+
+        /**
+         * Grace period for `CameraCaptureSession.onClosed` before the next session is configured
+         * anyway. A HAL that never reports the close must not wedge the camera.
+         */
+        const val SESSION_CLOSE_TIMEOUT_MS = 400L
 
         /** Highest JPEG quality; the encoder still caps the file at the advertised size. */
         const val JPEG_QUALITY = 98.toByte()

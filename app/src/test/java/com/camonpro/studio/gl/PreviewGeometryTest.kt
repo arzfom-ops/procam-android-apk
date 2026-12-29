@@ -9,16 +9,18 @@ import kotlin.math.sin
 
 /**
  * Locks the Phase 3.5 orientation fix: the preview must be upright for both lenses on the TECNO
- * CM7 (sensor 90 back / 270 front), the front preview mirrored, and the encoder output never
- * mirrored. Phase 3.6 adds the encoder geometry: a portrait recording counter-rotates the upright
- * picture inside the landscape recorder surface so it fills it without stretching and
- * `setOrientationHint()` lands it upright, while a landscape recording keeps the sensor frame.
+ * CM7 (sensor 90 back / 270 front) and the encoder output never mirrored. Phase 3.6 adds the
+ * encoder geometry: a portrait recording counter-rotates the upright picture inside the landscape
+ * recorder surface so it fills it without stretching and `setOrientationHint()` lands it upright,
+ * while a landscape recording keeps the sensor frame.
  *
- * Phase 4 adds two more guarantees: the gyro-EIS offsets must stay inside the digital crop so no
- * black edge can reach the frame, and the front preview is mirrored exactly once.
+ * Phase 4 adds the guarantee that the gyro-EIS offsets stay inside the digital crop so no black edge
+ * can reach the frame. Phase 5 takes the capture hint from the phone's physical rotation, because
+ * the UI stays portrait-locked.
  *
- * Phase 5 decides that mirror from the lens alone ([PreviewGeometry.previewMirror]) and takes the
- * capture hint from the phone's physical rotation, because the UI stays portrait-locked.
+ * Phase 6 settles the selfie mirror: the camera stream arrives unmirrored, so the quad only flips
+ * when the user turns the mirror toggle on ([PreviewGeometry.previewMirror]) — flipping it by
+ * default is what left the CM7 preview inverted. Recorded frames are never mirrored.
  *
  * Quad convention (see `CameraGlRenderer.setupQuad`): vertex (-1, 1) carries the buffer's top-left
  * texel, (-1, -1) its bottom-left texel, and NDC +Y points up.
@@ -289,15 +291,17 @@ class PreviewGeometryTest {
     // ---------------------------------------------------------------- preview mirror
 
     @Test
-    fun `preview mirror follows the lens`() {
-        assertTrue(PreviewGeometry.previewMirror(frontFacing = true))
-        assertFalse(PreviewGeometry.previewMirror(frontFacing = false))
+    fun `preview mirror is the user toggle on the front lens only`() {
+        assertFalse("default selfie preview is not flipped", PreviewGeometry.previewMirror(true, false))
+        assertTrue("toggle flips the selfie preview", PreviewGeometry.previewMirror(true, true))
+        assertFalse("back preview never flips", PreviewGeometry.previewMirror(false, true))
+        assertFalse(PreviewGeometry.previewMirror(false, false))
     }
 
     @Test
-    fun `front preview quad is mirrored for any texture transform`() {
+    fun `default front preview is not flipped for any texture transform`() {
         // Regression for the CM7 selfie preview: turning the head left moved the picture right
-        // because the quad was only flipped when the texture determinant looked "unmirrored".
+        // because the quad was flipped on top of an unmirrored stream.
         val textures = listOf(
             texMatrix(rotationDegrees = 0f),
             texMatrix(rotationDegrees = 90f),
@@ -305,24 +309,28 @@ class PreviewGeometryTest {
             texMatrix(rotationDegrees = 90f, flipY = true)
         )
         textures.forEach { tex ->
-            buildPreviewQuad(frontFacing = true)
-            assertTrue("selfie quad must flip (tex=$tex)", mvpDeterminant() < 0f)
-            buildPreviewQuad(frontFacing = false)
+            buildPreviewQuad(frontFacing = true, mirror = false)
+            assertTrue("selfie quad must not flip (tex=$tex)", mvpDeterminant() > 0f)
+            buildPreviewQuad(frontFacing = false, mirror = false)
             assertTrue("back quad must not flip (tex=$tex)", mvpDeterminant() > 0f)
         }
     }
 
     @Test
-    fun `front preview is mirrored exactly once with a plain texture`() {
+    fun `mirror toggle flips the front preview exactly once`() {
         val tex = texMatrix(rotationDegrees = 90f)
-        buildPreviewQuad(frontFacing = true)
-        assertTrue("selfie preview must be mirrored", drawnMirrored(tex))
+        buildPreviewQuad(frontFacing = true, mirror = false)
+        assertFalse("default selfie preview must stay readable", drawnMirrored(tex))
+
+        buildPreviewQuad(frontFacing = true, mirror = true)
+        assertTrue("mirror toggle must flip the preview", drawnMirrored(tex))
+        assertTrue(mvpDeterminant() < 0f)
     }
 
     @Test
-    fun `back preview is never mirrored`() {
+    fun `mirror toggle never flips the back preview`() {
         val tex = texMatrix(rotationDegrees = 90f)
-        buildPreviewQuad(frontFacing = false)
+        buildPreviewQuad(frontFacing = false, mirror = true)
         assertFalse("back preview must not be mirrored", drawnMirrored(tex))
     }
 
@@ -451,11 +459,12 @@ class PreviewGeometryTest {
 
     /**
      * Mirrors `CameraGlRenderer.composePreviewMatrix()`: cover-fit into a portrait viewfinder and
-     * flip the quad for the front lens only — the texture transform plays no part.
+     * flip the quad only for the front lens with the mirror toggle on — the texture transform plays
+     * no part.
      */
-    private fun buildPreviewQuad(frontFacing: Boolean) {
+    private fun buildPreviewQuad(frontFacing: Boolean, mirror: Boolean) {
         val scale = PreviewGeometry.coverScale(9f / 16f, 1080f / 1920f)
-        val mirrored = PreviewGeometry.previewMirror(frontFacing)
+        val mirrored = PreviewGeometry.previewMirror(frontFacing, mirror)
         PreviewGeometry.buildMvp(
             out = mvp,
             baseX = if (mirrored) -scale[0] else scale[0],

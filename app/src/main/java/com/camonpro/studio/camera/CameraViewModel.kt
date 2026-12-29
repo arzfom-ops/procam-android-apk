@@ -1,18 +1,24 @@
 package com.camonpro.studio.camera
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Size
 import android.view.SurfaceView
 import android.view.TextureView
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.camonpro.studio.audio.AudioInputManager
 import com.camonpro.studio.audio.AudioInputState
 import com.camonpro.studio.audio.AudioSourceOption
 import com.camonpro.studio.gl.ColorProfile
+import com.camonpro.studio.storage.MediaStoreSaver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 data class PresetOption(
@@ -62,6 +69,19 @@ data class CameraUiState(
      */
     val ultrawideZoom: Float? = null,
     val ultrawideActive: Boolean = false,
+    /**
+     * Front-preview mirror. Off by default, matching the stock camera on the CM7 (head left stays
+     * left); the toggle in the shutter row flips the live preview without restarting the session.
+     */
+    val mirrorPreview: Boolean = false,
+    /** HAL preview stabilization (API 33+) is available for the active lens. */
+    val previewStabilizationAvailable: Boolean = false,
+    /** Newest photo/video in DCIM/CamonProStudio; null while the album is empty. */
+    val latestCaptureUri: Uri? = null,
+    val latestCaptureMime: String = "image/jpeg",
+    val latestCaptureIsVideo: Boolean = false,
+    /** Downscaled bitmap of [latestCaptureUri], decoded off the main thread. */
+    val latestThumbnail: Bitmap? = null,
     val notice: String? = null
 ) {
     val isFront: Boolean
@@ -134,6 +154,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     manual = clamped,
                     oisAvailable = capabilities.supportsOpticalStabilization,
                     videoStabilizationAvailable = capabilities.supportsVideoStabilization,
+                    previewStabilizationAvailable = capabilities.supportsPreviewStabilization,
                     // The hidden ultrawide is a back-lens shortcut; the front sensor has none.
                     ultrawideZoom = if (backLens) ultrawide?.zoomLabel else null,
                     ultrawideActive = onUltrawide,
@@ -157,6 +178,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _state.update { it.copy(zoom = ratio) }
         }
 
+        override fun onMirrorPreviewChanged(enabled: Boolean) {
+            _state.update { it.copy(mirrorPreview = enabled) }
+        }
+
         override fun onPreviewLayout(previewSize: Size, displayAspect: Float) {
             _state.update {
                 it.copy(previewSize = previewSize, previewAspect = displayAspect)
@@ -168,6 +193,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onPhotoSaved(uri: Uri) {
+            rememberCapture(uri, "image/jpeg", isVideo = false)
             showNotice("Foto tersimpan di Galeri (DCIM/CamonProStudio)")
         }
 
@@ -187,6 +213,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             timerJob?.cancel()
             timerJob = null
             _state.update { it.copy(isRecording = false, recordingElapsedMs = 0L) }
+            if (uri != null) rememberCapture(uri, "video/mp4", isVideo = true)
             showNotice(
                 if (uri != null) {
                     "Video ${formatDuration(durationMs)} tersimpan di Galeri"
@@ -237,6 +264,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onStart() {
         controller.open()
+        refreshLatestCapture()
         // Registered only while the screen is started: no accelerometer in the background.
         orientationListener.enable()
         if (orientationListener.current != DeviceOrientation.UNKNOWN) {
@@ -252,6 +280,78 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun switchCamera() = controller.switchCamera()
+
+    /**
+     * Front-preview mirror toggle. The GL matrix picks it up on the next frame; the TextureView
+     * fallback reads the same flag from [CameraUiState.mirrorPreview].
+     */
+    fun toggleMirrorPreview() {
+        val enabled = !_state.value.mirrorPreview
+        _state.update { it.copy(mirrorPreview = enabled) }
+        controller.setMirrorPreview(enabled)
+    }
+
+    /**
+     * Opens the newest capture in the phone's built-in gallery. [context] comes from the composition
+     * so the intent launches in the app's own task; without a viewer a toast explains it instead of
+     * crashing the camera.
+     */
+    fun openLatestCapture(context: Context) {
+        val current = _state.value
+        val uri = current.latestCaptureUri
+        if (uri == null) {
+            showNotice("Belum ada foto atau video")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, current.latestCaptureMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val launched = runCatching { context.startActivity(intent) }.isSuccess
+        if (!launched) {
+            Toast.makeText(context, "Aplikasi Galeri tidak ditemukan", Toast.LENGTH_SHORT).show()
+            showNotice("Aplikasi Galeri tidak ditemukan")
+        }
+    }
+
+    /**
+     * Picks up the newest capture (from this session or a previous one) and its thumbnail. Both the
+     * MediaStore query and the thumbnail decode run on [Dispatchers.IO] so the preview never stutters.
+     */
+    fun refreshLatestCapture() {
+        viewModelScope.launch {
+            val capture = withContext(Dispatchers.IO) {
+                MediaStoreSaver.latestCapture(getApplication())
+            } ?: return@launch
+            if (_state.value.latestCaptureUri == capture.uri) return@launch
+            _state.update {
+                it.copy(
+                    latestCaptureUri = capture.uri,
+                    latestCaptureMime = capture.mimeType,
+                    latestCaptureIsVideo = capture.isVideo
+                )
+            }
+            loadThumbnail(capture.uri)
+        }
+    }
+
+    private fun rememberCapture(uri: Uri, mimeType: String, isVideo: Boolean) {
+        _state.update {
+            it.copy(
+                latestCaptureUri = uri,
+                latestCaptureMime = mimeType,
+                latestCaptureIsVideo = isVideo
+            )
+        }
+        viewModelScope.launch { loadThumbnail(uri) }
+    }
+
+    private suspend fun loadThumbnail(uri: Uri) {
+        val bitmap = withContext(Dispatchers.IO) {
+            MediaStoreSaver.loadThumbnail(getApplication(), uri)
+        } ?: return
+        _state.update { if (it.latestCaptureUri == uri) it.copy(latestThumbnail = bitmap) else it }
+    }
 
     /** Zoom ratio on the active lens; clamped to the range the UI knows about. */
     fun setZoom(ratio: Float) {

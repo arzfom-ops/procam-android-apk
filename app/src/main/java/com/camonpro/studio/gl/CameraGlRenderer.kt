@@ -78,6 +78,14 @@ class CameraGlRenderer(private val listener: Listener) {
     @Volatile
     private var frontFacing = false
 
+    /**
+     * Mirrors the front preview in X. Off by default: the camera stream is not mirrored by the HAL
+     * and the stock camera on the CM7 shows the selfie preview unmirrored, so flipping it by default
+     * made head-left move right. The UI toggle turns this on for users who prefer a mirror view.
+     */
+    @Volatile
+    private var mirrorPreview = false
+
     @Volatile
     private var eisEnabled = false
 
@@ -204,12 +212,22 @@ class CameraGlRenderer(private val listener: Listener) {
      * Geometry of the current camera/screen pair, taken from
      * `CameraCharacteristics.SENSOR_ORIENTATION` and the display rotation. The preview is rotated
      * by `sensorOrientation - displayRotation` (front: `sensorOrientation + displayRotation`) and
-     * mirrored horizontally for the front lens (see [composePreviewMatrix]).
+     * flipped horizontally for the front lens only when [setMirrorPreview] asks for it (see
+     * [composePreviewMatrix]).
      */
     fun setOrientation(sensorOrientation: Int, displayRotationDegrees: Int, frontFacing: Boolean) {
         this.sensorOrientation = sensorOrientation
         this.displayRotationDegrees = displayRotationDegrees
         this.frontFacing = frontFacing
+    }
+
+    /**
+     * Front-preview mirror toggle. Read once per frame on the GL thread, so it takes effect on the
+     * next frame without touching the capture session. The encoder path ignores it, so recorded
+     * frames stay unmirrored and text stays readable.
+     */
+    fun setMirrorPreview(enabled: Boolean) {
+        mirrorPreview = enabled
     }
 
     /** Enables the memcpy-free gyro-EIS crop; [stabilizer] may be null to disable. */
@@ -630,15 +648,15 @@ class CameraGlRenderer(private val listener: Listener) {
 
     /**
      * Cover-fit the camera aspect into the SurfaceView viewport, upright for the current display
-     * rotation and mirrored X for the front lens.
+     * rotation, with the optional front-camera mirror.
      *
      * `SurfaceTexture.getTransformMatrix()` already delivers the Camera2 stream upright on the
-     * TECNO CM7, so only the display aspect (swapped on quarter turns) and front-camera mirror are
-     * applied in `uMvp` — rotating again by `sensorOrientation` turns the preview sideways.
+     * TECNO CM7, so only the display aspect (swapped on quarter turns) and the mirror are applied
+     * in `uMvp` — rotating again by `sensorOrientation` turns the preview sideways.
      *
-     * The mirror is decided by the lens, never by the texture transform (see
-     * [PreviewGeometry.previewMirror]): the selfie preview is flipped exactly once, like the stock
-     * camera, and the back preview never is.
+     * The mirror is a user choice ([mirrorPreview]) applied to the front lens only, never a
+     * consequence of the texture transform (see [PreviewGeometry.previewMirror]): the CM7 front
+     * stream arrives unmirrored, so flipping it by default left head-left moving right.
      */
     private fun composePreviewMatrix(out: FloatArray) {
         val rotation = PreviewGeometry.rotationDegrees(
@@ -649,7 +667,7 @@ class CameraGlRenderer(private val listener: Listener) {
         val videoAspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
         val viewAspect = if (outputHeight > 0) outputWidth.toFloat() / outputHeight else videoAspect
         val scale = PreviewGeometry.coverScale(videoAspect, viewAspect)
-        val mirrored = PreviewGeometry.previewMirror(frontFacing)
+        val mirrored = PreviewGeometry.previewMirror(frontFacing, mirrorPreview)
         composeMatrix(
             out = out,
             baseX = if (mirrored) -scale[0] else scale[0],

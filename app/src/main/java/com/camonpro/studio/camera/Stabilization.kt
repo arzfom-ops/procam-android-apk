@@ -26,6 +26,22 @@ enum class StabilizationMode(val label: String, val chipLabel: String) {
 }
 
 /**
+ * How much of the stabilisation the hardware already does, so the software gyro-EIS layer can back
+ * off instead of fighting it. Two competing loops (HAL crop + gyro crop) are what reads as
+ * rubber-banding while panning.
+ */
+enum class StabilizerAssist {
+    /** No hardware layer: the software correction carries the whole stabilisation. */
+    NONE,
+
+    /** Optical stabilisation is on: it removes the high-frequency shake, the gyro trims the rest. */
+    OIS,
+
+    /** API 33 preview stabilization: the HAL already crops and shifts the stream. */
+    HARDWARE_PREVIEW
+}
+
+/**
  * Tuning of the software gyro-EIS layer, read by [GyroStabilizer] (offset shaping) and by
  * `CameraGlRenderer` (crop slack + clamping).
  *
@@ -33,6 +49,11 @@ enum class StabilizationMode(val label: String, val chipLabel: String) {
  * heavy footstep impacts never pull a black edge into the frame. [springHz] > 0 selects the
  * spring-damper smoothing used by ACTION (a first-order low-pass otherwise), and [horizonLock] is
  * the fraction of the measured roll the frame is levelled by.
+ *
+ * [deadzoneDeg] / [deadzonePan] drop the residual below the threshold instead of correcting it, so
+ * sensor noise cannot make the frame breathe. [panFollowSpeed] (rad/s) is the rate at which the
+ * correction fades out to [panFollowFloor]: an intentional pan is followed, not fought, which is
+ * what stops the picture from lagging behind the hand.
  */
 data class StabilizerTuning(
     val rateTau: Float,
@@ -45,7 +66,11 @@ data class StabilizerTuning(
     val maxRollDeg: Float,
     val maxPan: Float,
     val horizonLock: Float,
-    val cropZoom: Float
+    val cropZoom: Float,
+    val deadzoneDeg: Float,
+    val deadzonePan: Float,
+    val panFollowSpeed: Float,
+    val panFollowFloor: Float
 ) {
     companion object {
         val SMOOTH = StabilizerTuning(
@@ -59,7 +84,11 @@ data class StabilizerTuning(
             maxRollDeg = 2.5f,
             maxPan = 0.035f,
             horizonLock = 0f,
-            cropZoom = 1.12f
+            cropZoom = 1.12f,
+            deadzoneDeg = 0.08f,
+            deadzonePan = 0.0012f,
+            panFollowSpeed = 1.6f,
+            panFollowFloor = 0.25f
         )
 
         /**
@@ -78,12 +107,78 @@ data class StabilizerTuning(
             maxRollDeg = 4.5f,
             maxPan = 0.08f,
             horizonLock = 0.8f,
-            cropZoom = 1.26f
+            cropZoom = 1.26f,
+            deadzoneDeg = 0.12f,
+            deadzonePan = 0.0018f,
+            panFollowSpeed = 2.2f,
+            panFollowFloor = 0.35f
         )
 
-        fun forMode(mode: StabilizationMode): StabilizerTuning =
-            if (mode == StabilizationMode.ACTION) ACTION else SMOOTH
+        /**
+         * Profile for [mode], softened by the hardware layer that is already running. A device that
+         * stabilises the stream itself (preview stabilization) gets a much smaller software trim —
+         * the crop stays, so a residual correction can never expose a black edge.
+         */
+        fun forMode(
+            mode: StabilizationMode,
+            assist: StabilizerAssist = StabilizerAssist.NONE
+        ): StabilizerTuning {
+            val base = if (mode == StabilizationMode.ACTION) ACTION else SMOOTH
+            return when (assist) {
+                StabilizerAssist.NONE -> base
+                StabilizerAssist.OIS -> base.copy(
+                    rollGain = base.rollGain * 0.75f,
+                    panGain = base.panGain * 0.7f,
+                    deadzoneDeg = base.deadzoneDeg * 1.4f,
+                    deadzonePan = base.deadzonePan * 1.4f
+                )
+                StabilizerAssist.HARDWARE_PREVIEW -> base.copy(
+                    rollGain = base.rollGain * 0.35f,
+                    panGain = base.panGain * 0.25f,
+                    deadzoneDeg = base.deadzoneDeg * 1.8f,
+                    deadzonePan = base.deadzonePan * 1.8f,
+                    panFollowSpeed = base.panFollowSpeed * 0.7f
+                )
+            }
+        }
     }
+}
+
+/**
+ * Offset shaping shared by [GyroStabilizer] and the JVM tests, kept free of Android classes.
+ *
+ * The residual passes through a soft deadzone — micro jitter below the threshold is not a shake and
+ * correcting it only makes the frame breathe — and is then scaled by a pan gate that fades the
+ * correction out once the operator pans deliberately, so the picture follows the hand instead of
+ * being pulled back.
+ */
+internal object StabilizerShaping {
+
+    /** Values inside ±[threshold] collapse to 0; everything above keeps its full excursion. */
+    fun deadzone(value: Float, threshold: Float): Float {
+        if (threshold <= 0f) return value
+        return when {
+            value > threshold -> value - threshold
+            value < -threshold -> value + threshold
+            else -> 0f
+        }
+    }
+
+    /**
+     * 1 up to half of `panFollowSpeed` — ordinary handheld shake keeps the full correction — then
+     * fading linearly to `panFollowFloor` at `panFollowSpeed`, so a deliberate pan is followed.
+     */
+    fun panGate(speed: Float, tuning: StabilizerTuning): Float {
+        val limit = tuning.panFollowSpeed
+        if (limit <= 0f) return 1f
+        val fadeStart = limit * PAN_FADE_START
+        if (speed <= fadeStart) return 1f
+        val ratio = ((speed - fadeStart) / (limit - fadeStart)).coerceIn(0f, 1f)
+        return 1f + (tuning.panFollowFloor - 1f) * ratio
+    }
+
+    /** Fraction of `panFollowSpeed` below which the correction is not reduced at all. */
+    private const val PAN_FADE_START = 0.5f
 }
 
 /** Which preview/record pipeline the controller is currently running. */

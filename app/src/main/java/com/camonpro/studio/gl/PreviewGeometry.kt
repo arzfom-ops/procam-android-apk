@@ -85,16 +85,19 @@ internal object PreviewGeometry {
     /**
      * Whether the preview quad has to be flipped in X.
      *
-     * The mirror is decided by the lens alone: the front preview is mirrored exactly once (like the
-     * stock camera, so turning the head left moves the picture left) and the back preview never is.
+     * The mirror is a user choice and only ever applies to the front lens: the Camera2 stream that
+     * reaches the OES texture is *not* mirrored by the HAL on the CM7, and the stock camera shows
+     * that selfie preview unmirrored (head left stays left). Flipping it unconditionally is what
+     * left the selfie preview inverted, so [mirrorFront] — the UI toggle — decides.
      *
      * The `SurfaceTexture` transform matrix cannot tell us that the stream is "already mirrored":
      * its upper-left 2x2 determinant is negative for a plain vertical flip as well, and a horizontal
      * mirror and a vertical flip are the same linear map up to a 180° rotation, so the sign cannot
      * distinguish them. Reading the determinant as "the texture mirrors" is what left the CM7
-     * selfie preview unmirrored.
+     * selfie preview unmirrored in Phase 4.
      */
-    fun previewMirror(frontFacing: Boolean): Boolean = frontFacing
+    fun previewMirror(frontFacing: Boolean, mirrorFront: Boolean): Boolean =
+        frontFacing && mirrorFront
 
     /**
      * Clamps `[rollDeg, panX, panY]` (see `GyroStabilizer.readOffset`) to the slack the digital
