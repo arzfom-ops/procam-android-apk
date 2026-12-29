@@ -9,8 +9,10 @@ audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color eng
 OIS/gyro-EIS (done); Phase 3.5 = orientation/duration/aspect-ratio/photo-quality fixes from field
 testing (done); Phase 3.6 = encoder orientation for recordings + `CINEMATIC`/`HDR` color profiles
 (done). Phase 4 = front-camera double-mirror fix, pinch/quick zoom with dynamic `0.6x` ultrawide
-detection, and the `ACTION` (HyperSmooth-style) stabilization mode (done). Next in the PRD:
-GPU-graded JPEG/RAW capture.
+detection, and the `ACTION` (HyperSmooth-style) stabilization mode (done). Phase 5 = front-preview
+mirror fix, physical-orientation capture (portrait/landscape photos & videos), hidden-camera-id
+ultrawide probe, and the `PURA 80`/`LEICA AUTH`/`LEICA VIB` color profiles with a vignette (done).
+Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -23,7 +25,8 @@ GPU-graded JPEG/RAW capture.
 ```bash
 export ANDROID_HOME=/path/to/android-sdk   # needs platforms;android-36 + build-tools;36.0.0
 ./gradlew --console=plain assembleDebug    # APK: app/build/outputs/apk/debug/app-debug.apk
-./gradlew --console=plain testDebugUnitTest  # JVM tests: gl/PreviewGeometry + gl/EncoderClock
+./gradlew --console=plain testDebugUnitTest  # JVM tests: gl/PreviewGeometry, gl/EncoderClock,
+                                            # gl/ColorProfile, camera/DeviceOrientation
 ```
 CI (`.github/workflows/build-apk.yml`) runs the same command on push to `main` and uploads the
 artifact `procam-debug-apk`.
@@ -93,7 +96,11 @@ artifact `procam-debug-apk`.
   `scaleX = -cover`.
 - Colour profiles are pure uniform values (`ColorProfile` → `ColorGrade`) on one GLSL program, so
   switching never recompiles a shader and the encoder is graded with exactly the same look as the
-  preview. `HDR` adds the `uToneMap` uniform: a normalised Reinhard curve
+  preview. `ColorGrade.vignette` (`uVignette`, default `0f`) is the only screen-space term: the
+  radius comes from the quad NDC (`vScreen`), not `vTexCoord`, so it follows the frame and not a
+  rotated sensor texture. `PURA_80` (XMAGE: lifted shadows + shoulder, no vignette),
+  `LEICA_AUTH` (deep contrast, `vignette = 0.18f`) and `LEICA_VIB` (brighter/vivid,
+  `vignette = 0.08f`) are Phase 5; `ColorProfileTest` locks the labels and vignettes. `HDR` adds the `uToneMap` uniform: a normalised Reinhard curve
   (`x·(1+a)/(1+a·x)`, a = 1.4) that lifts the toe and compresses the shoulder with one divide per
   pixel — deliberately no exp/log and no 10-bit EGL/HEVC, so it holds 4K30. Adding a profile only
   needs an enum entry; the chip row is generated from `ColorProfile.entries` and scrolls
@@ -105,11 +112,22 @@ artifact `procam-debug-apk`.
   stills are a follow-up, do not assume `colorProfile` affects `takePhoto()`.
 - Orientation (Phase 3.5): `PreviewGeometry.rotationDegrees()` is the single source of truth —
   back = `sensor - display`, front = `sensor + display` (mirror applied afterwards in screen
-  space). `CameraGlRenderer` builds `MVP = Rz(EIS) · T · S(cover, mirror) · Rz(-rotation)`; the
+  space).
+- Capture orientation (Phase 5): the activity is `screenOrientation="portrait"`, so
+  `Display.getRotation()` is always 0 and every photo/clip used to be stored portrait.
+  `DeviceOrientationListener` (`camera/DeviceOrientation.kt`) wraps `OrientationEventListener`,
+  maps degrees to `Surface.ROTATION_*` with a 12° hysteresis, and is enabled in
+  `CameraViewModel.onStart()` / disabled in `onStop()` + `onCleared()`. `Camera2Controller` stores
+  the value and `jpegOrientation()` feeds it to **both** `JPEG_ORIENTATION` and
+  `setOrientationHint()`. The preview keeps the display rotation (the UI must not rotate). `CameraGlRenderer` builds `MVP = Rz(EIS) · T · S(cover, mirror) · Rz(-rotation)`; the
   rotation must stay right-most. `Camera2Controller.applyGlOrientation()` pushes sensor/display/
   facing into the renderer on open, on `surfaceChanged` and before `startRecording()`.
 - The GL **encoder** surface keeps landscape dimensions (MediaTek's 4K encoder is only stable
-  there) and is never mirrored. The upright OES texture is counter-rotated inside it:
+  there) and is never mirrored. Its matrix deliberately keeps using the **display** rotation (the
+  `SurfaceTexture` turn) even when the phone is landscape: the quad undoes that turn, so the stored
+  frame is the sensor buffer again and the physical-rotation hint describes it exactly. Feeding the
+  physical rotation into the quad drops the quarter turn and stretches the picture across the
+  landscape surface. The upright OES texture is counter-rotated inside it:
   `PreviewGeometry.encoderQuadRotation()` returns `360 - hint` for a portrait
   `setOrientationHint()` (90/270) and 0 for landscape (0/180), and
   `PreviewGeometry.encoderScale()` cover-fits the *reciprocal* aspect after that quarter turn, so
@@ -155,18 +173,30 @@ artifact `procam-debug-apk`.
   `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
   `CONTROL_AF_TRIGGER_START` + `AE_PRECAPTURE_TRIGGER_START`, `FOCUSED_LOCKED` or 1.5 s timeout) and
   `fastShutter.reset()` runs before every still.
-- Front-camera mirror (Phase 4): `SurfaceTexture.getTransformMatrix()` already mirrors the front
-  stream on the CM7, so flipping the quad as well double-mirrored the selfie. `CameraGlRenderer` now
-  asks `PreviewGeometry.mirrorInMvp(requestedMirror, texMatrixMirrors)`, where `texMatrixMirrors` is
-  the sign of the 2x2 upper-left determinant of `texMatrix` (`m00·m11 - m01·m10 < 0`). The rule is
-  XOR, not OR: front preview = mirrored exactly once, back preview = never, encoder = never (a
-  mirrored texture is flipped back). Never re-add a plain `if (mirrorPreview) -scale[0]`.
+- Front-camera mirror (Phase 5): the mirror is decided by the **lens only** —
+  `PreviewGeometry.previewMirror(frontFacing)`; the front preview is flipped once, the back never,
+  and the encoder is never mirrored. The Phase 4 `texMatrix` determinant test is gone: a negative
+  determinant also happens for a plain vertical flip, and a horizontal mirror and a vertical flip
+  differ only by a 180° rotation, so no sign test can tell "already mirrored" from "upside down" —
+  it left the CM7 selfie preview unmirrored (head left moved right). Never re-add the determinant
+  check, `mirrorInMvp`, or a plain `if (mirrorPreview) -scale[0]`.
 - Zoom (Phase 4): `CameraCapabilities` reads `CONTROL_ZOOM_RATIO_RANGE` into
   `minZoomRatio`/`maxZoomRatio`; `supportsZoom`/`hasUltraWide` drive the UI, and every value goes
   through `clampZoom()` before it reaches `CONTROL_ZOOM_RATIO` (an out-of-range ratio rejects the
   whole request). `applyZoom()` skips high-speed constrained sessions. `openInternal()` resets the
-  ratio to `clampZoom(1f)` on every lens switch — the front sensor usually has no range at all.
-  The `0.6x` chip exists only when `minZoomRatio < 1f`; never hardcode it.
+  ratio to `clampZoom(pendingZoomRatio ?: 1f)` on every lens switch — the front sensor usually has
+  no range at all. The `0.6x` chip exists only when `minZoomRatio < 1f` **or** a hidden ultrawide
+  lens was found; never hardcode it.
+- Hidden ultrawide (Phase 5): `CameraCapabilities.probeUltrawideLens()` tries ids `2..5`
+  (`HIDDEN_CAMERA_IDS`) through `runCatching { getCameraCharacteristics(id) }`, requires a
+  back-facing lens whose shortest focal length is ≤ 85 % of `MAIN_BACK_ID`'s, and labels it
+  `mainFocal / ultrawideFocal` clamped to `0.4..0.9`. `Camera2Controller` probes once
+  (`probeUltrawideOnce()`) and switches sessions with `useUltrawideLens()` /
+  `useMainLens(ratio)`; both fall back to id `"0"` when `openCamera` or
+  `CameraDevice.onError` fails, and the chip disappears. `selectZoomChip()` is the chip entry point
+  (it may switch lens); `setZoom()`/`zoomBy()` only ever move the active lens, so a pinch can never
+  trigger camera open/close churn. `onZoomChanged()` reports the effective ratio because the
+  ultrawide's own ratio is 1x while its label is `0.6x`.
 - `ACTION` stabilization (Phase 4) is `StabilizationMode.usesGyroEis` together with `SMOOTH+`; use
   that flag, not `== SMOOTH`, for anything that gates the software layer (gyro registration, the
   GL requirement notice, the fast-shutter hint). `StabilizerTuning.forMode()` is pushed into
