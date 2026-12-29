@@ -15,6 +15,8 @@ ultrawide probe, and the `PURA 80`/`LEICA AUTH`/`LEICA VIB` color profiles with 
 Phase 6 = smooth-video work (1080p60 high-speed sessions, API 33 preview stabilization with an
 OIS/HW-aware gyro profile, deadzone + pan-follow shaping, close-then-configure session switches),
 the definitive selfie mirror (off by default, user toggle) and the gallery thumbnail button (done).
+Phase 7 = RockSteady-inspired 3D quaternion gyro-EIS with timestamp-synced orientation history
+(done) plus the 4K-clean work: shadow denoise, ISP NR/EDGE FAST, flexible AE fps and HEVC 4K/2K.
 Next in the PRD: GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
@@ -87,11 +89,14 @@ artifact `procam-debug-apk`.
 - `LENS_OPTICAL_STABILIZATION_MODE_ON` and `CONTROL_VIDEO_STABILIZATION_MODE_ON` must not be
   requested together: `applyStabilization()` enables OIS when the lens has it and only falls back to
   video stabilisation when it does not. High-speed constrained sessions skip both keys.
-- Gyro-EIS (layer 2 of `SMOOTH+`) only exists in the GL pipeline (`GyroStabilizer` → 12% crop +
-  rotate/pan inside `composeMatrix()`). In `DIRECT` mode `SMOOTH` degrades to hardware only, and the
-  UI says so.
-- `GyroStabilizer` registers `TYPE_GYROSCOPE` on its own `CamonPro-Gyro` thread; the horizon overlay
-  keeps its own `TYPE_ROTATION_VECTOR` registration, so both run at once without conflict.
+  `ACTION` (`StabilizationMode.usesPureSoftwareEis`) forces **both** off: OIS moves the optical path
+  underneath the quaternion integration, so the gyro and the pixels would disagree.
+- Gyro-EIS (layer 2 of `SMOOTH+`/`ACTION`) only exists in the GL pipeline (`GyroStabilizer` →
+  homography warp inside `composeMatrix()`). In `DIRECT` mode `SMOOTH` degrades to hardware only,
+  and the UI says so.
+- `GyroStabilizer` registers `TYPE_GYROSCOPE` (or `TYPE_GYROSCOPE_UNCALIBRATED` minus `values[3..5]`)
+  at `SENSOR_DELAY_FASTEST` on its own `CamonPro-Gyro` thread; the horizon overlay keeps its own
+  `TYPE_ROTATION_VECTOR` registration, so both run at once without conflict.
 - Fast shutter hint (`Camera2Controller.evaluateFastShutter`) briefly switches AE off with
   ISO-scaled exposure to hit `1/(2·fps)` and releases the lock every ~4 s. Anything that changes the
   exposure mode must call `fastShutter.reset()`.
@@ -172,9 +177,9 @@ artifact `procam-debug-apk`.
   preview, the 3x3 grid and the horizon overlay; `state.aspectRatio.portraitRatio` is the
   `aspectRatio()` value. Switching ratio recreates the OES `SurfaceTexture` (sizes change) and is
   blocked while recording or capturing.
-- Still capture (Phase 3.5): the preview intentionally runs `EDGE_MODE_OFF`/`NOISE_REDUCTION_MODE_OFF`
-  (`applyProcessing`), so stills must use `applyBaseSettings()` + `applyStillQuality()` instead of
-  `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
+- Still capture (Phase 3.5): the live pipeline now runs `NOISE_REDUCTION_MODE_FAST`/`EDGE_MODE_FAST`
+  (`applyProcessing`, Phase 7), so stills must use `applyBaseSettings()` + `applyStillQuality()`
+  (NR/EDGE HIGH_QUALITY) instead of `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
   `CONTROL_AF_TRIGGER_START` + `AE_PRECAPTURE_TRIGGER_START`, `FOCUSED_LOCKED` or 1.5 s timeout) and
   `fastShutter.reset()` runs before every still.
 - Front-camera mirror (Phase 6, supersedes Phase 5): the CM7 front stream reaches the OES texture
@@ -236,16 +241,53 @@ artifact `procam-debug-apk`.
   (it may switch lens); `setZoom()`/`zoomBy()` only ever move the active lens, so a pinch can never
   trigger camera open/close churn. `onZoomChanged()` reports the effective ratio because the
   ultrawide's own ratio is 1x while its label is `0.6x`.
-- `ACTION` stabilization (Phase 4) is `StabilizationMode.usesGyroEis` together with `SMOOTH+`; use
+- `ACTION` stabilization (Phase 4/7) is `StabilizationMode.usesGyroEis` together with `SMOOTH+`; use
   that flag, not `== SMOOTH`, for anything that gates the software layer (gyro registration, the
-  GL requirement notice, the fast-shutter hint). `StabilizerTuning.forMode()` is pushed into
-  `GyroStabilizer.setTuning()` from `updateGyroState()` and read back by the renderer, so the crop
-  slack (1.12f vs 1.26f) has exactly one source of truth.
-- The gyro offsets are clamped by `PreviewGeometry.clampStabilizerOffset()` inside
-  `CameraGlRenderer.composeMatrix()` *before* the pan vector is turned by the encoder quad rotation.
-  The invariant is `cropZoom·(|cos roll| + |sin roll|) ≥ 1 + |pan|`; skip the clamp and a hard
+  GL requirement notice, the fast-shutter hint). `usesPureSoftwareEis` is the narrower flag for
+  "hardware stabilisation off, software owns everything" (ACTION only).
+  `StabilizerTuning.forMode()` is pushed into `GyroStabilizer.setTuning()` from
+  `updateGyroState()` and read back by the renderer, so the crop slack (1.12f vs 1.26f) has exactly
+  one source of truth.
+- The gyro correction is clamped by `QuaternionMath.clampAngle()` to
+  `QuaternionMath.maxCorrectionRadians(cropZoom, tanHalfFovX, tanHalfFovY)` *before* the homography
+  is built. The bound is `tan θ ≤ (cropZoom − 1) / (1/tan + cropZoom·tan)`; skip it and a hard
   footstep pulls a black edge into the frame. `ACTION` registers the rotation vector next to the
   gyroscope for the horizon lock (the overlay keeps its own registration, that is fine).
 - `ACTION` pins `CONTROL_AE_TARGET_FPS_RANGE` to `CameraCapabilities.steadyFpsRange()` (`[30,30]` on
   the CM7) via `targetFpsRange()` so AE cannot trade shutter speed for gain; a 60 fps preset keeps
-  `[60,60]` when the sensor advertises it. High-speed sessions keep their own burst range.
+  `[60,60]` when the sensor advertises it. High-speed sessions keep their own burst range. Every
+  other mode uses `CameraCapabilities.flexibleFpsRange()` (`[15,30]`/`[5,30]`), which is what keeps
+  indoor ISO (and therefore grain) down.
+- 4K/2K presets are HEVC (`4k30` 48 Mbps, `2k30` 26 Mbps). `prepareRecorder()` falls back to H.264
+  when `buildRecorder()` throws on HEVC setup; do not remove that catch.
+- `ColorGrade.denoise` drives the shadow-only 3x3 bilateral in `ColorShaders` (`uDenoise`,
+  `uTexelX`/`uTexelY` are one texel run through `uTexMatrix`). The denoise runs before the shadow
+  lift/tone map; profiles that lift shadows (RICH/HDR/PURA 80) keep `denoise >= 0.5` and their lift
+  was dialled back so 8-bit grain is not amplified.
+
+## RockSteady 3D gyro-EIS (Phase 7)
+- `QuaternionMath` is the whole stabilisation core and is Android-free: exact axis-angle
+  integration, shortest-arc SLERP, `q ⊗ q*`, calibrated homography `K·R·K⁻¹`, angle clamp and the
+  `QuaternionHistory` ring buffer. `QuaternionMathTest` locks all of it — keep the math there
+  instead of in `GyroStabilizer` so it stays JVM-testable.
+- `GyroStabilizer` integrates every gyro sample into a quaternion and stores it under
+  `SensorEvent.timestamp`. `sampleCorrection(frameTimestampNs, frontFacing, mode, outMatrix)` samples
+  at `frameTimestampNs - readoutOffsetMs` (20 ms SMOOTH+, 25 ms ACTION) and returns a row-major 3x3
+  homography, not a roll/pan triple. The renderer passes `surfaceTexture.timestamp`; never sample at
+  draw time or the 30–50 ms phase lag comes back.
+- The correction is `q_corr = q_smooth ⊗ q_raw*`. Smoothing is adaptive SLERP driven by
+  `smoothTau`, `panSpeed` (intent) and the instantaneous peak rate (jolt). `ACTION` composes a
+  horizon quaternion about Z before the facing mapping. The pan gate and deadzone still live in
+  `StabilizerShaping`.
+- Front camera: `QuaternionMath.toCameraFrame(q, frontFacing)` maps with `(w, -x, -y, z)` (front
+  module is 180° turned about the optical axis; pitch/yaw invert, roll does not). Do not replace it
+  with a quaternion component sign test based on the texture matrix.
+- `CameraGlRenderer` embeds the homography as `H · geometry` in `buildMvp(..., eisHomography)`;
+  `PreviewGeometry.preMultiplyHomography()` is 4x4 column-major (index `4*column + row`). For the
+  encoder the warp is turned with the picture via `PreviewGeometry.rotateHomography(h, quadRotation)`
+  so a portrait clip is not corrected sideways inside the landscape surface.
+- FOV: the renderer pushes `tanHalfFovX/Y` from a 65° long-side lens and the upright aspect;
+  `GyroStabilizer.setFieldOfView()` is what makes the homography FOV-scaled. Do not hardcode a pan
+  gain instead.
+- As of Phase 7 nothing calls the old `readOffset`/`clampStabilizerOffset`/`maxRollForCrop` path;
+  they were removed with the 2D pan approximation.

@@ -52,7 +52,10 @@ object CameraPresets {
             width = 3840,
             height = 2160,
             fps = 30,
-            bitrate = 60_000_000,
+            // HEVC holds the same quality at roughly half the bitrate of H.264; 48 Mbps keeps
+            // gradients clean and compression grain out of the 4K shadows. The recorder falls back
+            // to H.264 automatically when the encoder rejects HEVC.
+            bitrate = 48_000_000,
             hevc = true
         ),
         VideoPreset(
@@ -61,7 +64,8 @@ object CameraPresets {
             width = 2560,
             height = 1440,
             fps = 30,
-            bitrate = 40_000_000
+            bitrate = 26_000_000,
+            hevc = true
         ),
         VideoPreset(
             id = "1080p30",

@@ -52,6 +52,26 @@ class ColorProfileTest {
     }
 
     @Test
+    fun `shadow noise is tamed in the lifted profiles`() {
+        // Every profile now runs the shadow-only denoise, the lifted ones the hardest.
+        ColorProfile.entries.forEach { profile ->
+            assertTrue(
+                "${profile.chipLabel} denoise ${profile.grade.denoise}",
+                profile.grade.denoise in 0f..1f
+            )
+        }
+        listOf(ColorProfile.IPHONE_RICH, ColorProfile.HDR, ColorProfile.PURA_80).forEach {
+            assertTrue("${it.chipLabel} must denoise shadows", it.grade.denoise >= 0.5f)
+        }
+        // The shadow lift of the bright profiles was dialled back so it cannot amplify 8-bit grain.
+        assertTrue(ColorProfile.IPHONE_RICH.grade.lift <= 0.004f)
+        assertTrue(ColorProfile.PURA_80.grade.lift <= 0.009f)
+        assertTrue(ColorProfile.PURA_80.grade.shadowDepth <= 0.012f)
+        assertTrue("HDR must not run the tone map at full strength", ColorProfile.HDR.grade.toneMap < 1f)
+        assertTrue(ColorProfile.HDR.grade.toneMap > 0.8f)
+    }
+
+    @Test
     fun `chip labels stay unique so the scrollable selector is readable`() {
         val labels = ColorProfile.entries.map { it.chipLabel }
         assertEquals(labels.size, labels.toSet().size)

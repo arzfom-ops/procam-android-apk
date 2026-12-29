@@ -11,13 +11,12 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import com.camonpro.studio.camera.GyroStabilizer
+import com.camonpro.studio.camera.StabilizationMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
  * Zero-copy Camera2 → GPU → {preview, encoder} pipeline.
@@ -27,7 +26,7 @@ import kotlin.math.sin
  *
  * 1. the preview window surface (`SurfaceView`), rotated upright for the current display
  *    (`sensorOrientation - displayRotation`), cover-fitted, mirrored exactly once for the front
- *    camera (see [composePreviewMatrix]) and cropped/rotated by the gyro-EIS matrix;
+ *    camera (see [composePreviewMatrix]) and warped by the timestamp-synced gyro-EIS homography;
  * 2. the `MediaRecorder` input surface while recording, never mirrored. The upright picture is
  *    counter-rotated inside the landscape recorder surface so it fills it without stretching and
  *    `setOrientationHint()` — which follows the phone's *physical* orientation, since the UI is
@@ -95,6 +94,9 @@ class CameraGlRenderer(private val listener: Listener) {
     @Volatile
     private var stabilizer: GyroStabilizer? = null
 
+    @Volatile
+    private var stabilizationMode: StabilizationMode = StabilizationMode.OIS
+
     // ------------------------------------------------------------ GL thread only
 
     private var program = 0
@@ -116,6 +118,9 @@ class CameraGlRenderer(private val listener: Listener) {
     private var uShadowDepth = -1
     private var uToneMap = -1
     private var uVignette = -1
+    private var uDenoise = -1
+    private var uTexelX = -1
+    private var uTexelY = -1
 
     private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
@@ -154,7 +159,17 @@ class CameraGlRenderer(private val listener: Listener) {
 
     private val texMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
-    private val offsetBuffer = FloatArray(3)
+
+    /** Row-major 3x3 gyro-EIS perspective warp, one sample per frame for preview + encoder. */
+    private val homographyBuffer = FloatArray(9)
+    private val rotatedHomography = FloatArray(9)
+
+    /** One texel step in texcoord space for the shadow denoise, rotated by the texture matrix. */
+    private val texelX = FloatArray(2)
+    private val texelY = FloatArray(2)
+    private var frameTimestampNs = 0L
+    private var tanHalfFovX = DEFAULT_TAN_HALF_FOV
+    private var tanHalfFovY = DEFAULT_TAN_HALF_FOV
 
     private val frameAvailableListener = SurfaceTexture.OnFrameAvailableListener {
         try {
@@ -230,9 +245,13 @@ class CameraGlRenderer(private val listener: Listener) {
         mirrorPreview = enabled
     }
 
-    /** Enables the memcpy-free gyro-EIS crop; [stabilizer] may be null to disable. */
-    fun setStabilizer(stabilizer: GyroStabilizer?, enabled: Boolean) {
+    /**
+     * Enables the gyro-EIS warp; [stabilizer] may be null to disable. [mode] is forwarded to
+     * `sampleCorrection()` because only ACTION applies the horizon lock.
+     */
+    fun setStabilizer(stabilizer: GyroStabilizer?, enabled: Boolean, mode: StabilizationMode) {
         this.stabilizer = stabilizer
+        this.stabilizationMode = mode
         eisEnabled = enabled && stabilizer != null
     }
 
@@ -492,6 +511,9 @@ class CameraGlRenderer(private val listener: Listener) {
         uShadowDepth = GLES20.glGetUniformLocation(program, "uShadowDepth")
         uToneMap = GLES20.glGetUniformLocation(program, "uToneMap")
         uVignette = GLES20.glGetUniformLocation(program, "uVignette")
+        uDenoise = GLES20.glGetUniformLocation(program, "uDenoise")
+        uTexelX = GLES20.glGetUniformLocation(program, "uTexelX")
+        uTexelY = GLES20.glGetUniformLocation(program, "uTexelY")
         GLES20.glUniform1i(uTexture, 0)
     }
 
@@ -610,6 +632,11 @@ class CameraGlRenderer(private val listener: Listener) {
         try {
             surfaceTexture.updateTexImage()
             surfaceTexture.getTransformMatrix(texMatrix)
+            // Camera2's SurfaceTexture timestamp and SensorEvent.timestamp share CLOCK_MONOTONIC,
+            // so the EIS sample can be taken at the exposure instant instead of at draw time.
+            frameTimestampNs = surfaceTexture.timestamp
+            if (eisEnabled) updateFieldOfView()
+            updateDenoiseTexel()
         } catch (t: Throwable) {
             Log.w(TAG, "updateTexImage failed", t)
             return
@@ -710,53 +737,87 @@ class CameraGlRenderer(private val listener: Listener) {
         )
     }
 
-    /** M = [EIS roll/pan] · cover/mirror scale · sensor rotation (see [PreviewGeometry]). */
+    /** M = [EIS homography] · cover/mirror scale · sensor rotation (see [PreviewGeometry]). */
     private fun composeMatrix(out: FloatArray, baseX: Float, baseY: Float, rotationDegrees: Int) {
-        var roll = 0f
-        var panX = 0f
-        var panY = 0f
         var cropZoom = 1f
+        var homography: FloatArray? = null
         if (eisEnabled) {
             val stabilizer = stabilizer
             if (stabilizer != null) {
-                // ACTION crops harder (26%) than SMOOTH+ (12%); the offsets are clamped to that
-                // slack so no black edge can ever reach the preview or the recorded frame.
-                val tuning = stabilizer.tuning
-                cropZoom = tuning.cropZoom
-                if (stabilizer.readOffset(offsetBuffer)) {
-                    PreviewGeometry.clampStabilizerOffset(
-                        out = offsetBuffer,
-                        cropZoom = tuning.cropZoom,
-                        maxRollDeg = tuning.maxRollDeg,
-                        maxPan = tuning.maxPan
-                    )
-                    roll = -offsetBuffer[0]
-                    panX = -offsetBuffer[1]
-                    panY = -offsetBuffer[2]
+                // ACTION crops harder (26%) than SMOOTH+ (12%); the stabilizer clamps its warp to
+                // that same slack, so no black edge can ever reach the preview or the recording.
+                cropZoom = stabilizer.tuning.cropZoom
+                if (frameTimestampNs != 0L) {
+                    stabilizer.setFieldOfView(tanHalfFovX, tanHalfFovY)
+                    if (stabilizer.sampleCorrection(
+                            frameTimestampNs = frameTimestampNs,
+                            frontFacing = frontFacing,
+                            mode = stabilizationMode,
+                            outMatrix = homographyBuffer
+                        )
+                    ) {
+                        // The warp is calibrated in picture coordinates; express it in this quad's
+                        // surface frame (cover scale, mirror and the encoder quarter turn).
+                        PreviewGeometry.scaleHomography(
+                            homographyBuffer,
+                            baseX,
+                            baseY,
+                            rotationDegrees.toFloat(),
+                            rotatedHomography
+                        )
+                        homography = rotatedHomography
+                    }
                 }
             }
-        }
-        if (rotationDegrees != 0 && (panX != 0f || panY != 0f)) {
-            // The gyro offsets are device-space; when the quad is turned inside the frame the pan
-            // vector has to turn with it, or vertical shake would be corrected sideways.
-            val radians = Math.toRadians(-rotationDegrees.toDouble())
-            val c = cos(radians).toFloat()
-            val s = sin(radians).toFloat()
-            val turnedX = c * panX - s * panY
-            val turnedY = s * panX + c * panY
-            panX = turnedX
-            panY = turnedY
         }
         PreviewGeometry.buildMvp(
             out = out,
             baseX = baseX,
             baseY = baseY,
             rotationDegrees = rotationDegrees,
-            eisRollDegrees = roll,
-            eisPanX = panX,
-            eisPanY = panY,
-            zoom = cropZoom
+            eisRollDegrees = 0f,
+            eisPanX = 0f,
+            eisPanY = 0f,
+            zoom = cropZoom,
+            eisHomography = homography
         )
+    }
+
+    /**
+     * Field of view of the upright picture, expressed as the tangents of the half angles. The
+     * homography is FOV-scaled, so it needs the lens geometry rather than a fixed constant; the
+     * 65° figure describes the long side and the short side follows from the aspect.
+     */
+    private fun updateFieldOfView() {
+        if (inputWidth <= 0 || inputHeight <= 0) return
+        val rotation = PreviewGeometry.rotationDegrees(
+            sensorOrientation = sensorOrientation,
+            displayRotationDegrees = displayRotationDegrees,
+            frontFacing = frontFacing
+        )
+        val aspect = PreviewGeometry.rotatedAspect(inputWidth, inputHeight, rotation)
+        if (aspect >= 1f) {
+            tanHalfFovX = DEFAULT_TAN_HALF_FOV
+            tanHalfFovY = DEFAULT_TAN_HALF_FOV / aspect
+        } else {
+            tanHalfFovX = DEFAULT_TAN_HALF_FOV * aspect
+            tanHalfFovY = DEFAULT_TAN_HALF_FOV
+        }
+    }
+
+    /**
+     * Turns one texel of the camera buffer into a texcoord step. `getTransformMatrix()` may rotate
+     * or flip the OES texture, so the denoise neighbourhood has to be moved through the same
+     * matrix as the samples themselves, otherwise the 3x3 taps would land on the wrong neighbours.
+     */
+    private fun updateDenoiseTexel() {
+        if (inputWidth <= 0 || inputHeight <= 0) return
+        val stepU = 1f / inputWidth
+        val stepV = 1f / inputHeight
+        texelX[0] = texMatrix[0] * stepU
+        texelX[1] = texMatrix[1] * stepU
+        texelY[0] = texMatrix[4] * stepV
+        texelY[1] = texMatrix[5] * stepV
     }
 
     private fun drawQuad(mvp: FloatArray, grade: ColorGrade) {
@@ -782,6 +843,9 @@ class CameraGlRenderer(private val listener: Listener) {
         GLES20.glUniform1f(uShadowDepth, grade.shadowDepth)
         GLES20.glUniform1f(uToneMap, grade.toneMap)
         GLES20.glUniform1f(uVignette, grade.vignette)
+        GLES20.glUniform1f(uDenoise, grade.denoise)
+        GLES20.glUniform2f(uTexelX, texelX[0], texelX[1])
+        GLES20.glUniform2f(uTexelY, texelY[0], texelY[1])
 
         buffer.position(0)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, STRIDE_BYTES, buffer)
@@ -807,5 +871,8 @@ class CameraGlRenderer(private val listener: Listener) {
         const val SURFACE_TIMEOUT_MS = 1500L
         const val ENCODER_TIMEOUT_MS = 1500L
         const val SHUTDOWN_TIMEOUT_MS = 800L
+
+        /** Tangent of half of the ~65° long-side field of view of the CM7 lens. */
+        const val DEFAULT_TAN_HALF_FOV = 0.637f
     }
 }

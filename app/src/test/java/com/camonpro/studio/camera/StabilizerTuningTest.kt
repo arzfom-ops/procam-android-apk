@@ -1,13 +1,14 @@
 package com.camonpro.studio.camera
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Locks the smooth-video tuning: the software gyro-EIS layer has to back off when the hardware
- * already stabilises the stream (lens OIS, or API 33 preview stabilization), and a deliberate pan
- * has to fade the correction out instead of being pulled back.
+ * Locks the RockSteady-style gyro-EIS tuning: ACTION owns the correction with the hardware layer
+ * explicitly off, the software gain has to back off when hardware stabilisation is already running,
+ * and a deliberate pan has to fade the correction out instead of being pulled back.
  */
 class StabilizerTuningTest {
 
@@ -21,23 +22,29 @@ class StabilizerTuningTest {
     }
 
     @Test
+    fun `action is the pure software layer`() {
+        assertTrue(StabilizationMode.ACTION.usesPureSoftwareEis)
+        assertFalse(StabilizationMode.SMOOTH.usesPureSoftwareEis)
+        assertFalse(StabilizationMode.OIS.usesPureSoftwareEis)
+        assertTrue(StabilizationMode.ACTION.usesGyroEis)
+        assertTrue(StabilizationMode.SMOOTH.usesGyroEis)
+    }
+
+    @Test
     fun `hardware assist reduces the software correction`() {
         listOf(StabilizationMode.SMOOTH, StabilizationMode.ACTION).forEach { mode ->
             val base = StabilizerTuning.forMode(mode)
             val ois = StabilizerTuning.forMode(mode, StabilizerAssist.OIS)
             val preview = StabilizerTuning.forMode(mode, StabilizerAssist.HARDWARE_PREVIEW)
 
-            assertTrue("$mode: OIS must soften the roll", ois.rollGain < base.rollGain)
-            assertTrue("$mode: OIS must soften the pan", ois.panGain < base.panGain)
-            assertTrue("$mode: preview stab must soften more than OIS", preview.rollGain < ois.rollGain)
-            assertTrue("$mode: preview stab must soften the pan most", preview.panGain < ois.panGain)
-            assertTrue("$mode: hardware assist widens the roll deadzone", preview.deadzoneDeg > base.deadzoneDeg)
-            assertTrue("$mode: hardware assist widens the pan deadzone", preview.deadzonePan > base.deadzonePan)
+            assertTrue("$mode: OIS must soften the gain", ois.gain < base.gain)
+            assertTrue("$mode: preview stab must soften more than OIS", preview.gain < ois.gain)
+            assertTrue("$mode: hardware assist widens the deadzone", preview.deadzoneDeg > base.deadzoneDeg)
         }
     }
 
     @Test
-    fun `assist never changes the crop the renderer clamps against`() {
+    fun `assist never changes the crop the stabilizer clamps against`() {
         StabilizerAssist.entries.forEach { assist ->
             assertEquals(
                 StabilizerTuning.SMOOTH.cropZoom,
@@ -56,14 +63,26 @@ class StabilizerTuningTest {
     fun `action crops harder and follows pans faster than smooth`() {
         assertTrue(StabilizerTuning.ACTION.cropZoom > StabilizerTuning.SMOOTH.cropZoom)
         assertTrue(StabilizerTuning.ACTION.panFollowSpeed > StabilizerTuning.SMOOTH.panFollowSpeed)
+        assertTrue("ACTION levels the horizon", StabilizerTuning.ACTION.horizonLock > 0f)
+        assertEquals(0f, StabilizerTuning.SMOOTH.horizonLock, 1e-6f)
     }
 
     @Test
-    fun `deadzones stay below the correction limits`() {
+    fun `readout offset stays in the exposure-sync band`() {
         listOf(StabilizerTuning.SMOOTH, StabilizerTuning.ACTION).forEach { tuning ->
-            assertTrue("roll deadzone ${tuning.deadzoneDeg}", tuning.deadzoneDeg < tuning.maxRollDeg)
-            assertTrue("pan deadzone ${tuning.deadzonePan}", tuning.deadzonePan < tuning.maxPan)
+            assertTrue(
+                "readout offset ${tuning.readoutOffsetMs}ms",
+                tuning.readoutOffsetMs in 20f..30f
+            )
+        }
+    }
+
+    @Test
+    fun `deadzone stays small enough to be invisible`() {
+        listOf(StabilizerTuning.SMOOTH, StabilizerTuning.ACTION).forEach { tuning ->
+            assertTrue("deadzone ${tuning.deadzoneDeg}", tuning.deadzoneDeg < 0.2f)
             assertTrue(tuning.panFollowFloor > 0f && tuning.panFollowFloor <= 1f)
+            assertTrue(tuning.gain > 0.3f && tuning.gain <= 1f)
         }
     }
 

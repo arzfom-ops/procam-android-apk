@@ -5,19 +5,28 @@ package com.camonpro.studio.camera
  *
  * [OFF] removes every stabilisation request; [OIS] only asks the lens for optical stabilisation;
  * [SMOOTH] is the HyperSmooth-like mode: hardware OIS (when the lens has it) plus the software
- * gyro-EIS crop applied in `CameraGlRenderer`; [ACTION] is the aggressive variant for running and
- * handheld walking — the same two layers with a wider crop, stronger high-frequency damping,
- * horizon lock and a locked 30 fps range so AE cannot drop to a shutter that blurs motion.
+ * gyro-EIS warp applied in `CameraGlRenderer`; [ACTION] is the RockSteady-style variant for running
+ * and handheld walking — hardware stabilisation is switched **off** so the sensor path matches the
+ * gyro 1:1, and the whole correction is carried by the 3D quaternion gyro-EIS with a wider crop,
+ * horizon lock and a locked fps range so AE cannot drop to a shutter that blurs motion.
  */
 enum class StabilizationMode(val label: String, val chipLabel: String) {
     OFF("Stabilisasi off", "OFF"),
     OIS("OIS hardware", "OIS"),
     SMOOTH("Smooth+ (OIS + Gyro-EIS)", "SMOOTH+"),
-    ACTION("Action (OIS + Gyro-EIS ekstrem)", "ACTION");
+    ACTION("Action (Gyro-EIS 3D RockSteady)", "ACTION");
 
-    /** True when the software gyro-EIS layer runs on top of the hardware stabilisation. */
+    /** True when the software gyro-EIS layer runs (with or without the hardware layer). */
     val usesGyroEis: Boolean
         get() = this == SMOOTH || this == ACTION
+
+    /**
+     * True when the software layer owns the whole correction and the hardware stabilisers must stay
+     * off. OIS would move the optical path underneath the gyro integration, so the correction would
+     * be measured against a sensor that is no longer where the gyro says it is.
+     */
+    val usesPureSoftwareEis: Boolean
+        get() = this == ACTION
 
     companion object {
         fun byName(name: String?): StabilizationMode =
@@ -42,76 +51,64 @@ enum class StabilizerAssist {
 }
 
 /**
- * Tuning of the software gyro-EIS layer, read by [GyroStabilizer] (offset shaping) and by
- * `CameraGlRenderer` (crop slack + clamping).
+ * Tuning of the software gyro-EIS layer, read by [GyroStabilizer] (quaternion shaping) and by
+ * `CameraGlRenderer` (crop slack).
  *
  * [cropZoom] is the digital crop the correction may move inside: 12% for SMOOTH+, 26% for ACTION so
- * heavy footstep impacts never pull a black edge into the frame. [springHz] > 0 selects the
- * spring-damper smoothing used by ACTION (a first-order low-pass otherwise), and [horizonLock] is
- * the fraction of the measured roll the frame is levelled by.
+ * heavy footstep impacts never pull a black edge into the frame. [smoothTau] is the SLERP time
+ * constant of the target quaternion, [gain] the fraction of the measured correction that is applied,
+ * and [horizonLock] the fraction of the measured roll the frame is levelled by in ACTION.
  *
- * [deadzoneDeg] / [deadzonePan] drop the residual below the threshold instead of correcting it, so
- * sensor noise cannot make the frame breathe. [panFollowSpeed] (rad/s) is the rate at which the
- * correction fades out to [panFollowFloor]: an intentional pan is followed, not fought, which is
- * what stops the picture from lagging behind the hand.
+ * [readoutOffsetMs] shifts the quaternion sample earlier than the frame timestamp: the sensor event
+ * and the pixel read out of the sensor are not simultaneous (rolling-shutter readout plus pipeline
+ * latency), so sampling `timestamp - readoutOffsetMs` lines the correction up with the content of
+ * the frame instead of the content of the *next* one. 20–30 ms is the useful band.
+ *
+ * [deadzoneDeg] drops micro jitter below the threshold instead of correcting it, so sensor noise
+ * cannot make the frame breathe. [panFollowSpeed] (rad/s) is the rate at which the correction fades
+ * out to [panFollowFloor]: an intentional pan is followed, not fought, which is what stops the
+ * picture from lagging behind the hand.
  */
 data class StabilizerTuning(
     val rateTau: Float,
-    val residualTau: Float,
     val smoothTau: Float,
-    val springHz: Float,
-    val damping: Float,
-    val rollGain: Float,
-    val panGain: Float,
-    val maxRollDeg: Float,
-    val maxPan: Float,
+    val gain: Float,
     val horizonLock: Float,
     val cropZoom: Float,
     val deadzoneDeg: Float,
-    val deadzonePan: Float,
     val panFollowSpeed: Float,
-    val panFollowFloor: Float
+    val panFollowFloor: Float,
+    val readoutOffsetMs: Float
 ) {
     companion object {
         val SMOOTH = StabilizerTuning(
             rateTau = 0.12f,
-            residualTau = 0.35f,
             smoothTau = 0.06f,
-            springHz = 0f,
-            damping = 0f,
-            rollGain = 0.6f,
-            panGain = 0.35f,
-            maxRollDeg = 2.5f,
-            maxPan = 0.035f,
+            gain = 0.9f,
             horizonLock = 0f,
             cropZoom = 1.12f,
-            deadzoneDeg = 0.08f,
-            deadzonePan = 0.0012f,
+            deadzoneDeg = 0.05f,
             panFollowSpeed = 1.6f,
-            panFollowFloor = 0.25f
+            panFollowFloor = 0.25f,
+            readoutOffsetMs = 20f
         )
 
         /**
-         * Wider residual band (longer rate tau, shorter residual tau) so footstep jolts land in the
-         * shake term, a 2.2 Hz critically damped spring instead of the low-pass, and a 0.8 horizon
-         * lock that keeps the frame level while running.
+         * Wider crop and a longer SLERP time constant so footstep jolts are damped harder, a 0.8
+         * horizon lock that keeps the frame level while running, and a later sample so the
+         * correction is still aligned at 26% crop. ACTION runs with hardware stabilisation off, so
+         * the profile is never softened by [StabilizerAssist.OIS].
          */
         val ACTION = StabilizerTuning(
             rateTau = 0.22f,
-            residualTau = 0.18f,
             smoothTau = 0.12f,
-            springHz = 2.2f,
-            damping = 1.05f,
-            rollGain = 0.85f,
-            panGain = 0.6f,
-            maxRollDeg = 4.5f,
-            maxPan = 0.08f,
+            gain = 1f,
             horizonLock = 0.8f,
             cropZoom = 1.26f,
-            deadzoneDeg = 0.12f,
-            deadzonePan = 0.0018f,
+            deadzoneDeg = 0.08f,
             panFollowSpeed = 2.2f,
-            panFollowFloor = 0.35f
+            panFollowFloor = 0.35f,
+            readoutOffsetMs = 25f
         )
 
         /**
@@ -123,20 +120,16 @@ data class StabilizerTuning(
             mode: StabilizationMode,
             assist: StabilizerAssist = StabilizerAssist.NONE
         ): StabilizerTuning {
-            val base = if (mode == StabilizationMode.ACTION) ACTION else SMOOTH
+            val base = if (mode.usesPureSoftwareEis) ACTION else SMOOTH
             return when (assist) {
                 StabilizerAssist.NONE -> base
                 StabilizerAssist.OIS -> base.copy(
-                    rollGain = base.rollGain * 0.75f,
-                    panGain = base.panGain * 0.7f,
-                    deadzoneDeg = base.deadzoneDeg * 1.4f,
-                    deadzonePan = base.deadzonePan * 1.4f
+                    gain = base.gain * 0.75f,
+                    deadzoneDeg = base.deadzoneDeg * 1.4f
                 )
                 StabilizerAssist.HARDWARE_PREVIEW -> base.copy(
-                    rollGain = base.rollGain * 0.35f,
-                    panGain = base.panGain * 0.25f,
+                    gain = base.gain * 0.35f,
                     deadzoneDeg = base.deadzoneDeg * 1.8f,
-                    deadzonePan = base.deadzonePan * 1.8f,
                     panFollowSpeed = base.panFollowSpeed * 0.7f
                 )
             }

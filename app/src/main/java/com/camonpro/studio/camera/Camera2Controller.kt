@@ -413,7 +413,7 @@ class Camera2Controller(
         }
     }
 
-    /** OFF / OIS / OIS + gyro-EIS. Also drives the gyroscope registration. */
+    /** OFF / OIS / SMOOTH+ / ACTION. Also drives the gyroscope registration. */
     fun setStabilization(newMode: StabilizationMode) {
         cameraHandler.post {
             if (stabilization == newMode) return@post
@@ -423,7 +423,13 @@ class Camera2Controller(
             refreshRepeatingRequest()
             if (newMode.usesGyroEis && !useGlPipeline) {
                 notifyMain {
-                    listener.onNotice("Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware")
+                    listener.onNotice(
+                        if (newMode.usesPureSoftwareEis) {
+                            "ACTION butuh pipeline OpenGL: tanpa GL koreksi software tidak berjalan"
+                        } else {
+                            "Gyro-EIS butuh pipeline OpenGL; hanya stabilisasi hardware"
+                        }
+                    )
                 }
             }
             notifyMain { listener.onEngineState(currentPipeline(), stabilization) }
@@ -1069,6 +1075,10 @@ class Camera2Controller(
         val caps = capabilities
         val assist = when {
             caps == null -> StabilizerAssist.NONE
+            // ACTION is the pure RockSteady-style software layer: OIS and the HAL video/crop
+            // stabilisers stay off, so the gyro integrates the sensor path 1:1 and the software
+            // correction carries the whole job at full gain.
+            stabilization.usesPureSoftwareEis -> StabilizerAssist.NONE
             stabilization.usesGyroEis && caps.supportsPreviewStabilization ->
                 StabilizerAssist.HARDWARE_PREVIEW
             stabilization != StabilizationMode.OFF && caps.supportsOpticalStabilization ->
@@ -1080,7 +1090,7 @@ class Camera2Controller(
             gyroStabilizer.isAvailable
         gyroStabilizer.setTuning(StabilizerTuning.forMode(stabilization, assist))
         gyroStabilizer.setEnabled(eis)
-        glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis)
+        glRenderer?.setStabilizer(if (eis) gyroStabilizer else null, eis, stabilization)
     }
 
     /**
@@ -1585,12 +1595,14 @@ class Camera2Controller(
     /**
      * FPS range for the request. ACTION pins the highest fixed rate (30 fps on the CM7) so AE has
      * no room to trade shutter speed for gain while the operator is moving — a slow shutter during
-     * a footstep is exactly the motion blur gyro-EIS cannot remove.
+     * a footstep is exactly the motion blur gyro-EIS cannot remove. Every other mode accepts the
+     * flexible range the sensor advertises (`[15, 30]` / `[5, 30]`) so an indoor scene can lengthen
+     * the exposure instead of spiking ISO into visible grain.
      */
     private fun targetFpsRange(caps: CameraCapabilities, config: ResolvedVideoConfig): Range<Int> {
         if (config.highSpeed) return config.fpsRange
         if (stabilization == StabilizationMode.ACTION) return caps.steadyFpsRange(config.fps)
-        return caps.fpsRangeFor(config.fps)
+        return caps.flexibleFpsRange(config.fps)
     }
 
     /**
@@ -1607,14 +1619,19 @@ class Camera2Controller(
     }
 
     /**
-     * Layer 1 of [StabilizationMode.SMOOTH] / [StabilizationMode.ACTION]: hardware stabilisation.
+     * Layer 1 of [StabilizationMode.SMOOTH]: hardware stabilisation.
      *
      * `CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION` (API 33+) is preferred when the HAL
      * advertises it: it stabilises the preview *and* the recorded stream with the device's own crop,
      * which is what the stock camera uses. It is mutually exclusive with lens OIS, exactly like
      * `CONTROL_VIDEO_STABILIZATION_MODE_ON`, so OIS is only requested when preview stabilization is
-     * not. Either way the software gyro-EIS crop in `CameraGlRenderer` stays the second layer, but
-     * softened by `StabilizerAssist` so the two do not fight. High-speed constrained sessions reject
+     * not. Either way the software gyro-EIS warp in `CameraGlRenderer` stays the second layer, but
+     * softened by `StabilizerAssist` so the two do not fight.
+     *
+     * [StabilizationMode.ACTION] is the exception: it runs *pure* software gyro-EIS, so every
+     * hardware stabiliser is switched off. OIS moves the optical path underneath the quaternion
+     * integration, which makes the gyro-measured motion and the pixels disagree — the software
+     * correction then fights the lens instead of the shake. High-speed constrained sessions reject
      * these keys entirely.
      */
     private fun applyStabilization(
@@ -1623,9 +1640,11 @@ class Camera2Controller(
         highSpeed: Boolean
     ) {
         if (highSpeed) return
+        val pureSoftware = stabilization.usesPureSoftwareEis
         val software = stabilization.usesGyroEis
-        val previewStab = software && caps.supportsPreviewStabilization
+        val previewStab = software && !pureSoftware && caps.supportsPreviewStabilization
         val oisOn = stabilization != StabilizationMode.OFF &&
+            !pureSoftware &&
             caps.supportsOpticalStabilization &&
             !previewStab
         if (caps.hasOpticalStabilizationKey) {
@@ -1640,6 +1659,7 @@ class Camera2Controller(
         }
         if (caps.hasVideoStabilizationKey) {
             val mode = when {
+                pureSoftware -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 previewStab -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                 software && caps.supportsVideoStabilization && !oisOn ->
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
@@ -1695,23 +1715,47 @@ class Camera2Controller(
         }
     }
 
+    /**
+     * Live preview / video ISP processing.
+     *
+     * The old flat pipeline deliberately ran NR MINIMAL + EDGE OFF, which left fine sensor grain in
+     * shadows and indoor walls even with stabilisation off. FAST is the low-latency pair: it keeps
+     * up with 30/60 fps and 4K, removes the chroma/grain noise, and stays far away from the waxy,
+     * 200 ms look of HIGH_QUALITY (which stills ask for in [applyStillQuality]). Every mode is
+     * availability-checked, because sending an unadvertised mode rejects the whole request.
+     */
     private fun applyProcessing(builder: CaptureRequest.Builder, caps: CameraCapabilities) {
         when {
-            caps.supportsNoiseReductionMinimal -> builder.set(
-                CaptureRequest.NOISE_REDUCTION_MODE,
-                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
-            )
             caps.supportsNoiseReductionFast -> builder.set(
                 CaptureRequest.NOISE_REDUCTION_MODE,
                 CameraMetadata.NOISE_REDUCTION_MODE_FAST
+            )
+            caps.supportsNoiseReductionHighQuality -> builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            )
+            caps.supportsNoiseReductionMinimal -> builder.set(
+                CaptureRequest.NOISE_REDUCTION_MODE,
+                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
             )
             caps.supportsNoiseReductionOff -> builder.set(
                 CaptureRequest.NOISE_REDUCTION_MODE,
                 CameraMetadata.NOISE_REDUCTION_MODE_OFF
             )
         }
-        if (caps.supportsEdgeModeOff) {
-            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+        when {
+            caps.supportsEdgeFast -> builder.set(
+                CaptureRequest.EDGE_MODE,
+                CameraMetadata.EDGE_MODE_FAST
+            )
+            caps.supportsEdgeHighQuality -> builder.set(
+                CaptureRequest.EDGE_MODE,
+                CameraMetadata.EDGE_MODE_HIGH_QUALITY
+            )
+            caps.supportsEdgeModeOff -> builder.set(
+                CaptureRequest.EDGE_MODE,
+                CameraMetadata.EDGE_MODE_OFF
+            )
         }
     }
 
