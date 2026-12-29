@@ -28,8 +28,9 @@ import java.util.concurrent.TimeUnit
  *    cropped/rotated by the gyro-EIS matrix;
  * 2. the `MediaRecorder` input surface while recording, in sensor orientation and never mirrored,
  *    so the saved file stays readable and `setOrientationHint()` can rotate it at playback time.
- *    Encoder frames carry timestamps relative to the first frame of the recording, otherwise
- *    MediaRecorder muxes the uptime clock into the MP4 duration.
+ *    Encoder frames are timestamped with `System.nanoTime()`, the absolute monotonic clock the
+ *    muxer stamps its audio track (and the real-time 700 ms initial delay) with; a 0-based video
+ *    track makes `MediaRecorder.stop()` fail (see [EncoderClock]).
  *
  * Nothing is allocated per frame: matrices, uniform reads and the vertex buffer are pre-allocated
  * fields, and the frame loop only reuses them. This matters on the TECNO CM7 where only ~2 GB of
@@ -135,8 +136,8 @@ class CameraGlRenderer(private val listener: Listener) {
     private var encoderFrames = 0L
 
     /**
-     * Clock origin of the running recording; `SurfaceTexture.timestamp` counts nanoseconds since
-     * boot and must never reach `eglPresentationTimeANDROID` as-is (see [EncoderClock]).
+     * Keeps the `MediaRecorder` video track on the same absolute monotonic clock as its audio
+     * track; see [EncoderClock]. Never rebase these timestamps to 0.
      */
     private val encoderClock = EncoderClock()
 
@@ -303,6 +304,9 @@ class CameraGlRenderer(private val listener: Listener) {
 
     /** Frames written to the encoder during the current recording; 0 means nothing was muxed. */
     fun encoderFrameCount(): Long = encoderFrames
+
+    /** Span covered by those frames, for `stop()` failure diagnostics. */
+    fun encoderElapsedMs(): Long = encoderClock.elapsedNs() / 1_000_000L
 
     /** Destroys the encoder EGL surface; waits briefly so `MediaRecorder` is not left dangling. */
     fun releaseEncoder() {
@@ -548,6 +552,9 @@ class CameraGlRenderer(private val listener: Listener) {
     private fun createEncoderSurfaceLocked(surface: Surface, width: Int, height: Int): Boolean {
         releaseEncoderLocked()
         if (released || !egl.isReady) return false
+        if (!egl.isRecordable) {
+            Log.w(TAG, "EGL config lacks EGL_RECORDABLE_ANDROID; MediaRecorder may reject frames")
+        }
         egl.makeCurrent(pbufferSurface)
         val eglSurface = egl.createWindowSurface(surface)
         if (eglSurface == EGL14.EGL_NO_SURFACE) {
@@ -591,7 +598,6 @@ class CameraGlRenderer(private val listener: Listener) {
         }
 
         val grade = colorProfile.grade
-        val timestamp = surfaceTexture.timestamp
 
         if (hasPreview && outputWidth > 0 && outputHeight > 0) {
             GLES20.glViewport(0, 0, outputWidth, outputHeight)
@@ -608,8 +614,9 @@ class CameraGlRenderer(private val listener: Listener) {
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 composeEncoderMatrix(mvpMatrix)
                 drawQuad(mvpMatrix, grade)
-                val pts = encoderClock.presentationTime(timestamp)
+                val pts = encoderClock.presentationTime()
                 if (egl.swapBuffers(encoderEglSurface, pts)) {
+                    if (encoderFrames == 0L) Log.i(TAG, "encoder first frame pts=$pts")
                     encoderFrames += 1L
                 } else {
                     Log.w(TAG, "encoder swapBuffers failed at pts=$pts")

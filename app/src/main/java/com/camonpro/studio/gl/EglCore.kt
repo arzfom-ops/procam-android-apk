@@ -24,9 +24,17 @@ internal class EglCore {
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
     private var config: EGLConfig? = null
+    private var configRecordable = false
 
     val isReady: Boolean
         get() = display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT
+
+    /**
+     * True when the chosen config carries `EGL_RECORDABLE_ANDROID`, i.e. surfaces created from it
+     * are accepted by the hardware video encoder behind `MediaRecorder`.
+     */
+    val isRecordable: Boolean
+        get() = configRecordable
 
     fun initialize(): Boolean {
         if (isReady) return true
@@ -42,15 +50,23 @@ internal class EglCore {
         }
         display = eglDisplay
 
-        val eglConfig = chooseConfig(recordable = true, pbuffer = true)
-            ?: chooseConfig(recordable = false, pbuffer = true)
-            ?: chooseConfig(recordable = true, pbuffer = false)
-            ?: chooseConfig(recordable = false, pbuffer = false)
+        var eglConfig: EGLConfig? = null
+        var recordable = false
+        for ((wantRecordable, wantPbuffer) in CONFIG_ATTEMPTS) {
+            val candidate = chooseConfig(recordable = wantRecordable, pbuffer = wantPbuffer)
+            if (candidate != null) {
+                eglConfig = candidate
+                recordable = wantRecordable
+                break
+            }
+        }
         if (eglConfig == null) {
             Log.e(TAG, "no usable ES2 config")
             return false
         }
         config = eglConfig
+        configRecordable = recordable
+        Log.i(TAG, "EGL config selected (recordable=$recordable)")
 
         val contextAttributes = intArrayOf(
             EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
@@ -156,7 +172,7 @@ internal class EglCore {
 
     fun swapBuffers(surface: EGLSurface, timestampNanos: Long): Boolean {
         if (!isReady || surface == EGL14.EGL_NO_SURFACE) return false
-        // 0 is a valid timestamp: it is the first frame of a recording (see CameraGlRenderer).
+        // Negative means "keep the buffer timestamp" (preview); 0 is a legal PTS.
         if (timestampNanos >= 0L) {
             try {
                 EGLExt.eglPresentationTimeANDROID(display, surface, timestampNanos)
@@ -187,5 +203,16 @@ internal class EglCore {
     private companion object {
         const val TAG = "CamonProGl"
         const val EGL_RECORDABLE_ANDROID = 0x3142
+
+        /**
+         * `EGL_RECORDABLE_ANDROID` first: the config must be accepted by the video encoder, and
+         * without a pbuffer surface the context cannot stay current while no preview is attached.
+         */
+        val CONFIG_ATTEMPTS = listOf(
+            true to true,
+            false to true,
+            true to false,
+            false to false
+        )
     }
 }

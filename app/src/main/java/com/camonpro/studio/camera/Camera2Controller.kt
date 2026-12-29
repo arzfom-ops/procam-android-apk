@@ -122,6 +122,10 @@ class Camera2Controller(
     private var highSpeedSession = false
     private var encoderUsesGl = false
 
+    /** Last `MediaRecorder.OnErrorListener` payload; explains a failing `stop()`. */
+    @Volatile
+    private var recorderError: String? = null
+
     private var released = false
 
     /** Set by the fast-shutter hint when AE picked a shutter slow enough to blur gyro-EIS. */
@@ -456,7 +460,7 @@ class Camera2Controller(
                             if (config.highSpeed) {
                                 "High-speed: rekaman langsung tanpa color/EIS shader"
                             } else {
-                                "Encoder OpenGL sibuk — rekaman memakai surface langsung"
+                                "Encoder OpenGL tidak tersedia — rekaman memakai surface langsung"
                             }
                         )
                     }
@@ -1009,6 +1013,7 @@ class Camera2Controller(
         pending: MediaStoreSaver.PendingVideo
     ): MediaRecorder {
         closeRecordingPfd()
+        recorderError = null
         val descriptor = if (pending.file == null) {
             context.contentResolver.openFileDescriptor(pending.uri, "rw")
         } else {
@@ -1067,8 +1072,23 @@ class Camera2Controller(
                 setAudioEncodingBitRate(128_000)
                 setAudioSamplingRate(48_000)
                 setOrientationHint(jpegOrientation())
+                setOnErrorListener { _, what, extra ->
+                    recorderError = "what=$what extra=$extra"
+                    Log.e(TAG, "MediaRecorder error what=$what extra=$extra")
+                    // A dead recorder makes stop() throw; end the clip from the camera thread.
+                    cameraHandler.post { if (recording) stopRecordingInternal() }
+                }
+                setOnInfoListener { _, what, extra ->
+                    Log.i(TAG, "MediaRecorder info what=$what extra=$extra")
+                }
                 prepare()
             }
+            Log.i(
+                TAG,
+                "Recording ${config.size.width}x${config.size.height}@${config.fps}fps " +
+                    "${if (useHevc) "HEVC" else "H.264"} " +
+                    "${config.preset.bitrate / 1_000_000}Mbps"
+            )
             return recorder
         } catch (t: Throwable) {
             runCatching { recorder.reset() }
@@ -1089,37 +1109,60 @@ class Camera2Controller(
         } catch (t: Throwable) {
             Log.w(TAG, "stopRepeating during record stop failed", t)
         }
-        // Drain any in-flight GL swapBuffers() before tearing down the MediaRecorder surface.
+        // Drain any in-flight GL swapBuffers() before MediaRecorder touches the surface.
         if (usedGl) {
             glRenderer?.pauseEncoderAndWait()
         } else {
             glRenderer?.setEncoderEnabled(false)
         }
         val glFrames = if (usedGl) glRenderer?.encoderFrameCount() ?: 0L else -1L
+        val glSpanMs = if (usedGl) glRenderer?.encoderElapsedMs() ?: 0L else 0L
         var stoppedCleanly = true
         var failureReason: String? = null
         if (recorder != null) {
-            try {
-                recorder.stop()
-            } catch (t: Throwable) {
-                Log.e(TAG, "MediaRecorder.stop failed (duration=${duration}ms, glFrames=$glFrames)", t)
+            // stop() throws "stop failed." when the muxer never saw a frame or when the clip is
+            // shorter than one frame. Neither can produce a playable file, so the recorder is
+            // reset instead and the pending MediaStore entry is discarded below.
+            if (usedGl && glFrames == 0L) {
                 stoppedCleanly = false
-                failureReason = if (usedGl && glFrames == 0L) {
-                    "Gagal menyimpan: encoder OpenGL tidak menerima frame"
-                } else {
-                    "Gagal menyimpan video (${t.message ?: t.javaClass.simpleName})"
+                failureReason = "Gagal menyimpan: encoder OpenGL tidak menerima frame"
+                Log.e(TAG, "MediaRecorder.stop skipped: no frame reached the GL encoder " +
+                    "(duration=${duration}ms)")
+            } else if (duration < MIN_RECORDING_MS) {
+                stoppedCleanly = false
+                failureReason = "Rekaman terlalu singkat / dibatalkan"
+                Log.w(
+                    TAG,
+                    "MediaRecorder.stop skipped: duration=${duration}ms glFrames=$glFrames"
+                )
+            } else {
+                try {
+                    recorder.stop()
+                } catch (t: Throwable) {
+                    Log.e(
+                        TAG,
+                        "MediaRecorder.stop failed (duration=${duration}ms glFrames=$glFrames " +
+                            "glSpan=${glSpanMs}ms recorderError=$recorderError)",
+                        t
+                    )
+                    stoppedCleanly = false
+                    failureReason = "Gagal menyimpan video (${t.message ?: t.javaClass.simpleName})"
                 }
             }
+        }
+        // Destroy the EGL surface while MediaRecorder still owns its input surface.
+        releaseGlEncoder()
+        if (recorder != null) {
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
         }
+        recorderError = null
         mediaRecorder = null
         closeRecordingPfd()
         pendingVideo = null
-        releaseGlEncoder()
         var uri: Uri? = null
         if (pending != null) {
-            uri = if (stoppedCleanly && duration >= MIN_RECORDING_MS) {
+            uri = if (stoppedCleanly) {
                 runCatching { MediaStoreSaver.finalizeVideo(context, pending) }
                     .onFailure {
                         Log.e(TAG, "finalizeVideo failed", it)
@@ -1127,9 +1170,6 @@ class Camera2Controller(
                     }
                     .getOrNull()
             } else {
-                if (failureReason == null && duration < MIN_RECORDING_MS) {
-                    failureReason = "Rekaman terlalu singkat / dibatalkan"
-                }
                 MediaStoreSaver.discardVideo(context, pending)
                 null
             }
@@ -1146,16 +1186,18 @@ class Camera2Controller(
         } else {
             glRenderer?.setEncoderEnabled(false)
         }
+        Log.e(TAG, "failRecording: $message (recorderError=$recorderError)")
+        releaseGlEncoder()
         mediaRecorder?.let { recorder ->
             runCatching { recorder.reset() }
             runCatching { recorder.release() }
         }
         mediaRecorder = null
+        recorderError = null
         closeRecordingPfd()
         pendingVideo?.let { MediaStoreSaver.discardVideo(context, it) }
         pendingVideo = null
         recording = false
-        releaseGlEncoder()
         audioRouter?.resumeMeter()
         notifyMain { listener.onError(message) }
         createPreviewSession()
