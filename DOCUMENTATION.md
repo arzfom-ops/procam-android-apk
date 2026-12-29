@@ -38,7 +38,7 @@ app/src/main/java/com/camonpro/studio/
 │   ├── CameraPresets.kt          # Definisi preset 4K/2K/1080p/720p & RAW/JPEG
 │   ├── ManualControls.kt         # ManualSettings (AUTO/PRO) + ManualProfile hasil clamping
 │   ├── GyroStabilizer.kt         # TYPE_GYROSCOPE + low-pass → offset rotasi/pan untuk EIS
-│   ├── Stabilization.kt          # StabilizationMode (OFF/OIS/SMOOTH) + PreviewPipeline
+│   ├── Stabilization.kt          # StabilizationMode (OFF/OIS/SMOOTH/ACTION) + tuning + PreviewPipeline
 │   └── CameraViewModel.kt        # State UI (preset, mode, PRO, audio, color, stabilisasi)
 ├── gl/                           # Fase 3 — color engine + gyro-EIS
 │   ├── CameraGlRenderer.kt       # Render thread, OES SurfaceTexture, dual output preview+encoder
@@ -127,17 +127,19 @@ mengangkat black level.
 * Lapis 2 — `GyroStabilizer` di thread `CamonPro-Gyro` (10 ms sampling): laju angular dipecah
   low-pass (gerakan disengaja) dan residual (guncangan mikro), residual diintegrasikan secara
   *leaky* supaya selalu kembali ke tengah, lalu dihaluskan sekali lagi. Hasilnya
-  `[rotationDeg, panX, panY]` yang dipakai `CameraGlRenderer` di dalam crop digital 12%
-  (`EIS_CROP_ZOOM = 1.12f`), berlaku untuk kamera belakang **dan** depan, preview maupun encoder.
-* Fast shutter hint: saat `SMOOTH+` + `AUTO`, `Camera2Controller` membaca
+  `[rotationDeg, panX, panY]` yang dipakai `CameraGlRenderer` di dalam crop digital
+  (`StabilizerTuning.cropZoom`: 1.12f untuk `SMOOTH+`, 1.26f untuk `ACTION` — lihat 3f), berlaku
+  untuk kamera belakang **dan** depan, preview maupun encoder.
+* Fast shutter hint: saat `SMOOTH+`/`ACTION` + `AUTO`, `Camera2Controller` membaca
   `SENSOR_EXPOSURE_TIME`/`SENSOR_SENSITIVITY` dari `TotalCaptureResult`. Jika shutter lebih lambat
   dari `1/(2·fps)` dan ISO masih punya headroom, exposure dikunci sementara pada shutter cepat
   dengan ISO setara (kecerahan dipertahankan), lalu dilepas lagi tiap ~4 detik agar AE bisa
   menyesuaikan.
 
 **UI.** `CameraScreen` menampilkan chip profil warna (`NATURAL`/`RICH`/`CINEMA`/`HDR`/`WARM`/`LOG`) dan toggle
-`OFF`/`OIS`/`SMOOTH+` di atas bar kontrol, plus badge `GL · <profil> · OIS+EIS 12%` yang berubah
-jadi `GL OFF · surface langsung` saat fallback. Grid 3x3, horizon level, audio meter, dan panel PRO
+`OFF`/`OIS`/`SMOOTH+`/`ACTION` di atas bar kontrol (baris chip bisa di-scroll), plus badge
+`GL · <profil> · OIS+EIS` (`+EIS 26%` untuk `ACTION`) yang berubah jadi `GL OFF · surface langsung`
+saat fallback. Grid 3x3, horizon level, audio meter, dan panel PRO
 tidak berubah; horizon overlay memakai registrasi rotation-vector sendiri sehingga tidak bentrok
 dengan `GyroStabilizer`.
 
@@ -230,6 +232,49 @@ jalur RGBA8 yang sama. Semua profil hanya mengganti uniform, jadi preview dan re
 yang identik dan tidak ada recompile shader saat berganti profil. Chip profil dibuat dari
 `ColorProfile.entries` di dalam `Row` yang bisa di-scroll horizontal, sehingga enam preset tetap
 muat di layar sempit.
+
+## 3f. Fase 4 — Mirror Depan, Zoom & Mode ACTION
+
+**1. Mirror kamera depan (double-mirror).** `SurfaceTexture.getTransformMatrix()` pada TECNO CM7
+sudah memirror stream kamera depan, sementara `composePreviewMatrix()` juga membalik X saat
+`mirrorPreview == true` — hasilnya selfie terbalik dibanding kamera bawaan. `PreviewGeometry` kini
+membaca determinan blok 2x2 kiri-atas `texMatrix` (`m00·m11 - m01·m10`): nilai negatif berarti
+transform sudah mengandung refleksi. `PreviewGeometry.mirrorInMvp(requestedMirror, texMatrixMirrors)`
+membandingkan (XOR) kebutuhan mirror dengan fakta itu, sehingga:
+
+* preview depan dimirror **tepat satu kali** — oleh `texMatrix` atau oleh kuad, tidak keduanya;
+* preview belakang tidak pernah dimirror (refleksi dari `texMatrix`, jika ada, dibalik kembali);
+* frame encoder tidak pernah dimirror untuk kedua lensa, jadi teks pada video tersimpan tetap
+  terbaca. `composeEncoderMatrix()` memakai kompensasi yang sama.
+
+**2. Zoom (pinch + chip cepat).** `CameraCapabilities` membaca
+`CONTROL_ZOOM_RATIO_RANGE` (API 30+) menjadi `minZoomRatio`/`maxZoomRatio`, plus `supportsZoom` dan
+`hasUltraWide` (`minZoomRatio < 1f`). `Camera2Controller.setZoom()` selalu melewatkan nilai ke
+`clampZoom()` dan menyetel `CaptureRequest.CONTROL_ZOOM_RATIO` pada request preview, rekaman dan
+foto (dilewati pada high-speed constrained session yang menolak key tambahan). Zoom di-reset ke 1x
+di `openInternal()` saat berganti lensa. Di UI, `Modifier.zoomGestures` memakai
+`detectTransformGestures` pada lapisan di atas preview (di bawah kontrol, jadi tombol tetap dapat
+tap) dan `ZoomBar` menampilkan chip cepat: `0.6x` (atau `minZoomRatio`) hanya bila sensor benar-benar
+mencapai di bawah 1x, lalu `1x`/`2x`/`5x` yang difilter `<= maxZoomRatio`, dengan pembacaan aktif
+`1.0x`/`2.4x` yang ikut berubah saat pinch.
+
+**3. Mode `ACTION` (HyperSmooth-style).** `StabilizationMode.ACTION` menambah lapis software yang
+lebih agresif di atas OIS (tetap aktif di kamera belakang bila didukung):
+
+* `StabilizerTuning.ACTION` memakai crop digital 26% (`cropZoom = 1.26f`, vs 1.12f di `SMOOTH+`),
+  `rateTau` 0.22 s / `residualTau` 0.18 s sehingga jolt langkah kaki masuk ke suku residual,
+  spring-damper 2.2 Hz kritikal (menggantikan low-pass orde satu) yang menyerap guncangan tanpa
+  overshoot namun tetap mengikuti pan lambat, dan horizon lock 0.8;
+* `GyroStabilizer.setTuning()` dipanggil dari `updateGyroState()`; pada mode ini rotation vector
+  ikut diregistrasi (bersama gyroscope) untuk horizon lock, dan `readOffset()` mengembalikan
+  `roll + lock` yang dibatasi `maxRollDeg`/`maxPan`;
+* `PreviewGeometry.clampStabilizerOffset()` membatasi pan/roll ke slack crop
+  (`cropZoom·(|cos|+|sin|) ≥ 1 + |pan|`, roll maksimum `asin(cropZoom/√2) − 45°`), dipanggil
+  `CameraGlRenderer.composeMatrix()` sebelum MVP disusun, sehingga tepi hitam tidak pernah muncul di
+  preview maupun rekaman;
+* `Camera2Controller.targetFpsRange()` mengunci `CONTROL_AE_TARGET_FPS_RANGE` ke range tetap
+  tertinggi (`steadyFpsRange()`, `[30,30]` di CM7) agar AE tidak menurunkan shutter dan menimbulkan
+  motion blur saat bergerak. Fast-shutter hint juga aktif untuk mode ini.
 
 ## 4. Pipeline Build Cloud (Tanpa Software Lokal)
 

@@ -8,7 +8,9 @@ Product requirements live in `PRD.md`, architecture in `DOCUMENTATION.md`, priva
 audio meter, PRO manual controls and overlays (done); Phase 3 = OpenGL color engine + hybrid
 OIS/gyro-EIS (done); Phase 3.5 = orientation/duration/aspect-ratio/photo-quality fixes from field
 testing (done); Phase 3.6 = encoder orientation for recordings + `CINEMATIC`/`HDR` color profiles
-(done). Next in the PRD: GPU-graded JPEG/RAW capture.
+(done). Phase 4 = front-camera double-mirror fix, pinch/quick zoom with dynamic `0.6x` ultrawide
+detection, and the `ACTION` (HyperSmooth-style) stabilization mode (done). Next in the PRD:
+GPU-graded JPEG/RAW capture.
 
 ## Toolchain (pinned, verified)
 - Gradle 9.9.4 (wrapper), AGP 9.5.3, JDK 21 (CI: temurin 21; JDK 17 also works)
@@ -153,3 +155,28 @@ artifact `procam-debug-apk`.
   `applyPreviewSettings()`. AF/AE are locked first (`startPrecapture()` →
   `CONTROL_AF_TRIGGER_START` + `AE_PRECAPTURE_TRIGGER_START`, `FOCUSED_LOCKED` or 1.5 s timeout) and
   `fastShutter.reset()` runs before every still.
+- Front-camera mirror (Phase 4): `SurfaceTexture.getTransformMatrix()` already mirrors the front
+  stream on the CM7, so flipping the quad as well double-mirrored the selfie. `CameraGlRenderer` now
+  asks `PreviewGeometry.mirrorInMvp(requestedMirror, texMatrixMirrors)`, where `texMatrixMirrors` is
+  the sign of the 2x2 upper-left determinant of `texMatrix` (`m00·m11 - m01·m10 < 0`). The rule is
+  XOR, not OR: front preview = mirrored exactly once, back preview = never, encoder = never (a
+  mirrored texture is flipped back). Never re-add a plain `if (mirrorPreview) -scale[0]`.
+- Zoom (Phase 4): `CameraCapabilities` reads `CONTROL_ZOOM_RATIO_RANGE` into
+  `minZoomRatio`/`maxZoomRatio`; `supportsZoom`/`hasUltraWide` drive the UI, and every value goes
+  through `clampZoom()` before it reaches `CONTROL_ZOOM_RATIO` (an out-of-range ratio rejects the
+  whole request). `applyZoom()` skips high-speed constrained sessions. `openInternal()` resets the
+  ratio to `clampZoom(1f)` on every lens switch — the front sensor usually has no range at all.
+  The `0.6x` chip exists only when `minZoomRatio < 1f`; never hardcode it.
+- `ACTION` stabilization (Phase 4) is `StabilizationMode.usesGyroEis` together with `SMOOTH+`; use
+  that flag, not `== SMOOTH`, for anything that gates the software layer (gyro registration, the
+  GL requirement notice, the fast-shutter hint). `StabilizerTuning.forMode()` is pushed into
+  `GyroStabilizer.setTuning()` from `updateGyroState()` and read back by the renderer, so the crop
+  slack (1.12f vs 1.26f) has exactly one source of truth.
+- The gyro offsets are clamped by `PreviewGeometry.clampStabilizerOffset()` inside
+  `CameraGlRenderer.composeMatrix()` *before* the pan vector is turned by the encoder quad rotation.
+  The invariant is `cropZoom·(|cos roll| + |sin roll|) ≥ 1 + |pan|`; skip the clamp and a hard
+  footstep pulls a black edge into the frame. `ACTION` registers the rotation vector next to the
+  gyroscope for the horizon lock (the overlay keeps its own registration, that is fine).
+- `ACTION` pins `CONTROL_AE_TARGET_FPS_RANGE` to `CameraCapabilities.steadyFpsRange()` (`[30,30]` on
+  the CM7) via `targetFpsRange()` so AE cannot trade shutter speed for gain; a 60 fps preset keeps
+  `[60,60]` when the sensor advertises it. High-speed sessions keep their own burst range.
